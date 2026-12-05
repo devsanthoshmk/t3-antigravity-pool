@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+accounts.json
+state.sqlite*
+profiles/
+sign-ins/
+locks/
+*.lock

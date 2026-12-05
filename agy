@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export AGY_POOL_MODE=route
+exec python3 "$DIR/pool.py" "$@"

@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+POOL_DIR="${AGY_POOL_ROOT:-$HOME/.local/share/t3-antigravity-pool}"
+exec python3 "$POOL_DIR/pool.py" "$@"
