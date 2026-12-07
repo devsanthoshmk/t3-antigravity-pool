@@ -1,32 +1,37 @@
 # t3-antigravity-pool
 
-**Native per-session multi-account profile router for the Antigravity (`agy`) CLI and T3 Code.**
+**Native multi-account profile router and idle-boundary ACP supervisor for the Antigravity (`agy`) CLI and T3 Code.**
 
-Route new `agy acp` sessions (including Gemini 4 Hydrogen and other Antigravity models) across multiple enrolled Google accounts based on live 5-hour and weekly quota—while keeping a single clean `Antigravity` provider in T3 Code.
+Route `agy acp` sessions (including Gemini 4 Hydrogen and other Antigravity models) across multiple enrolled Google accounts using live 5-hour and weekly quota—proactively rotating before exhaustion while keeping a single clean `Antigravity` provider in T3 Code and zero HTTP MITM proxies.
 
 ---
 
 ## What It Solves
 
-Adding multiple Antigravity provider instances in T3 Code duplicates models across the model picker and subagent configuration. **t3-antigravity-pool** keeps a single `Antigravity` provider configured in T3 Code and routes each new session behind the scenes:
+Adding multiple Antigravity provider instances in T3 Code duplicates models across the model picker and subagent configuration. **t3-antigravity-pool** keeps a single `Antigravity` provider configured in T3 Code and manages quota across enrolled accounts behind the scenes:
 
 - **Single provider in T3 Code:** No duplicate provider instances or model-picker bloat.
-- **Native quota-aware routing:** Probes `agy usage --json` before launching new sessions and switches automatically when the active account drops below the remaining-quota threshold or hits a 5-hour/weekly limit.
-- **Sticky active account:** Keeps using your active healthy account across sessions until its quota runs low, preserving cache locality and predictable behavior.
-- **Zero proxy hacks:** No MITM HTTP proxy, custom endpoint patching, or token-forwarding glue.
+- **Parallel quota-aware routing:** Probes `agy usage --json` in parallel under a shared launch budget, checking both 5-hour and weekly windows before starting sessions.
+- **Proactive 10% reserve threshold:** Automatically rotates away from accounts once remaining 5-hour or weekly quota drops below `10%` (`AGY_POOL_MIN_REMAINING=0.10`), before hitting hard `0%` rate limits.
+- **Seamless turn-boundary handoff:** An idle-boundary ACP stdio supervisor monitors settled turns and retires idle sessions cleanly when quota falls below reserve so T3 Code relaunches on a healthier account on the next turn (resuming via `session/load`).
+- **Sticky healthy accounts:** Keeps using your active healthy account while above reserve to preserve cache locality and predictable behavior.
+- **Zero proxy hacks:** No MITM HTTP proxy, custom endpoint patching, or token-forwarding glue—the official `agy` binary handles all upstream calls directly.
 
 ---
 
 ## How It Works
 
-`t3-antigravity-pool` acts as a lightweight wrapper around the official `agy` binary (`AGY_POOL_MODE=route`):
+`t3-antigravity-pool` wraps the official `agy` binary via `~/.local/share/t3-antigravity-pool/agy` (`AGY_POOL_MODE=route`):
 
-1. When T3 Code launches `agy acp`, the router checks cached and live quota (`agy usage --json`) for enrolled accounts inside isolated temporary `HOME` probes, coalesced with per-account file locks (`fcntl.flock`).
-2. It picks the highest-tier eligible account (sticky active healthy account first, then highest remaining 5-hour quota, falling back cleanly if a probe times out).
-3. It rewrites `--gemini-dir` (and `GEMINI_HOME`) to that account's isolated profile directory (`~/.local/share/t3-antigravity-pool/profiles/<id>`), then `execv`s the real `agy` binary.
-4. **Native execution:** `agy` handles OAuth token refresh, project ID lookup, request headers, and Cloud Code API calls directly.
-5. **Shared T3 Code workspace state:** Each isolated profile symlinks T3 Code's `brain/`, `conversations/`, `mcp/`, `builtin/`, `antigravity-cli/skills`, `GEMINI.md`, `AGENTS.md`, and `config` back to your primary T3 profile—keeping memory, conversations, rules, and skills unified while isolating credentials.
-6. Non-routable commands (`agy --help`, `agy acp --login`, `agy usage`, etc.) pass straight through to `agy` untouched.
+1. **Parallel, shared-deadline quota probing:** When T3 Code launches `agy acp`, the router runs `agy usage --json` probes in parallel inside isolated temporary `HOME` directories with per-account file locks (`fcntl.flock`) and a shared launch budget. Successful readings (`last_ok_at`) and transient errors (`last_error`) are tracked separately so temporary timeouts never erase prior good quota data or clear active cooldowns.
+2. **Tiered account selection:** Picks the highest-tier eligible account (verified healthy accounts above the 10% reserve first, keeping the active account sticky while healthy, and falling back cleanly when probes time out).
+3. **Isolated native profile launch:** Rewrites `--gemini-dir` (and `GEMINI_HOME`) to the selected account's profile directory (`~/.local/share/t3-antigravity-pool/profiles/<id>`), syncs T3's display token, and symlinks shared T3 workspace state (`brain/`, `conversations/`, `mcp/`, `builtin/`, `antigravity-cli/skills`, `GEMINI.md`, `AGENTS.md`, and `config`) back to your primary T3 profile so memory, conversations, rules, and skills stay unified while credentials remain isolated.
+4. **Idle-boundary ACP stdio supervisor (`AGY_POOL_AUTO_RETIRE=1`):** When enabled, the supervisor forwards raw JSON-RPC frames untouched over binary non-blocking I/O (`selectors`):
+   - Never interrupts mid-turn, mid-frame, or while client requests, agent permission/RPC calls, or tool calls are active.
+   - Checks quota in the background between settled turns (with debouncing, expedited on refusal/error/quota hints).
+   - If the active account drops below the reserve threshold and a healthier replacement exists, updates the active account and T3's display token, then exits cleanly once T3 is verified idle (`AGY_POOL_SETTLE_SECONDS`). On the next prompt, T3 Code relaunches `agy acp` on the healthier account and resumes the conversation via `session/load`.
+   - Set `AGY_POOL_AUTO_RETIRE=0` to disable supervision and `execv` `agy` directly.
+5. **Clean mode isolation & pass-through:** Non-routable commands (`agy --help`, `agy acp --login`, `agy usage`, etc.) pass straight through to `agy`. The `agy-pool` admin CLI explicitly unsets `AGY_POOL_MODE` so `agy-pool status`, `agy-pool check`, and `agy-pool use` work cleanly even when invoked from inside an active Antigravity session.
 
 ---
 
@@ -46,7 +51,7 @@ cd t3-antigravity-pool
 ./install.sh
 ```
 
-`install.sh` places `pool.py` and the `agy` router wrapper in `~/.local/share/t3-antigravity-pool/` and installs `agy-pool` into `~/.local/bin/agy-pool`.
+`install.sh` performs atomic temp-file-and-rename installations of `pool.py` and the `agy` router wrapper into `~/.local/share/t3-antigravity-pool/` and `agy-pool` into `~/.local/bin/agy-pool`, avoiding race conditions if `agy` is running during an upgrade.
 
 ---
 
@@ -62,6 +67,12 @@ Check live 5-hour and weekly remaining quota across all enrolled accounts:
 
 ```sh
 agy-pool status
+```
+
+Use cached quota without triggering fresh probes:
+
+```sh
+agy-pool status --cached
 ```
 
 Force a fresh `agy usage --json` verification across every account:
@@ -118,17 +129,21 @@ Edit your T3 Code `settings.json` and expand `~` to your absolute home directory
 | --- | --- | --- |
 | `AGY_BIN` | Auto-detected (`agy` on `PATH` or `~/.local/bin/agy`) | Path to the real official `agy` binary. |
 | `AGY_POOL_ROOT` | `~/.local/share/t3-antigravity-pool` | Directory storing `accounts.json`, `state.sqlite`, locks, and isolated profiles. |
-| `AGY_POOL_MIN_REMAINING` | `0.02` | Minimum remaining quota fraction (`0.02` = 2%) before an active account rotates to a healthier one. |
+| `AGY_POOL_MIN_REMAINING` | `0.10` | Minimum remaining quota fraction (`0.10` = 10%) before an active account rotates to a healthier one. |
 | `AGY_POOL_USAGE_TTL` | `120` | Seconds to cache successful `agy usage --json` probe results. |
 | `AGY_POOL_FAILURE_TTL` | `30` | Seconds to cache transient probe errors before retrying. |
-| `AGY_POOL_LAUNCH_PROBE_TIMEOUT` | `10` | Per-account timeout (seconds) when probing usage during ACP session launch. |
-| `AGY_POOL_LAUNCH_BUDGET` | `18` | Total time budget (seconds) across all probes during ACP session launch. |
+| `AGY_POOL_LAUNCH_PROBE_TIMEOUT` | `8` | Per-account timeout (seconds) when probing usage during ACP session launch. |
+| `AGY_POOL_LAUNCH_BUDGET` | `12` | Total shared time budget (seconds) across parallel probes during ACP session launch. |
+| `AGY_POOL_CLI_PROBE_TIMEOUT` | `30` | Timeout and shared budget (seconds) for manual `agy-pool status` / `agy-pool check` probes. |
+| `AGY_POOL_AUTO_RETIRE` | `1` | Enable (`1`) or disable (`0`) the idle-boundary ACP stdio supervisor for automatic turn-boundary rotation. |
+| `AGY_POOL_RETIRE_DEBOUNCE` | `30` | Minimum seconds between routine background quota checks after settled turns. |
+| `AGY_POOL_SETTLE_SECONDS` | `1.5` | Quiet idle period (seconds) with no pending RPCs, tools, or buffered stdio before retiring a session. |
 
 ---
 
 ## Running Tests
 
-The test suite uses an isolated temporary directory and a mock `agy` binary—it does not touch live credentials or network endpoints:
+The isolated test suite (`8` tests) uses temporary directories and a mock `agy` binary—covering the 10% reserve rules, parallel shared-deadline probing, legacy cache migration and error preservation, idle-boundary retirement, outliving tool/RPC protection, mid-settle abort on new prompts, T3 binding safety, and `AGY_POOL_MODE` isolation—without touching live credentials or network endpoints:
 
 ```sh
 python3 test_pool.py -v
@@ -138,7 +153,7 @@ python3 test_pool.py -v
 
 ## Considerations & Account Policy
 
-- **Per-session routing:** Account selection occurs when a new `agy acp` session starts; active sessions stay pinned to their assigned profile and do not switch mid-conversation.
+- **Turn-boundary rotation scope:** Automatic rotation operates across settled turn boundaries so active generations and tool executions are never disrupted; a single very large turn can consume more than the `10%` reserve before the next boundary check runs.
 - **One T3 profile per pool:** Each routed profile binds canonically to the T3 profile directory that initialized it to protect active session state.
 - **Provider Terms of Service:** Cycling multiple Google accounts for quota management may conflict with upstream provider Terms of Service and can carry a risk of account restriction or suspension. Use this tool thoughtfully, only with accounts you are authorized to operate, and at your own discretion.
 
