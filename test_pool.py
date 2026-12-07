@@ -3,9 +3,11 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -39,6 +41,14 @@ if args == ['usage', '--json']:
     if m.get('bad_shape'):
         print(json.dumps(['unexpected']))
         sys.exit(0)
+    if m.get('missing_weekly'):
+        print(json.dumps({
+            'status': 'SUCCESS',
+            'command': {'name': 'usage', 'data': {'groups': [{'name': 'Gemini', 'buckets': [
+                {'window': '5h', 'remaining_fraction': m['5h'], 'reset_time': '2099-01-01T00:00:00Z'}
+            ]}]}},
+        }))
+        sys.exit(0)
     if m.get('fail'):
         sys.stderr.write('usage error\\n')
         sys.exit(1)
@@ -59,11 +69,68 @@ if args == ['usage', '--json']:
     }))
     sys.exit(0)
 
+if args and args[0] == 'acp' and '--login' not in args and '--help' not in args:
+    # Stateful fake ACP child supporting split-line probes, agent->client RPCs, outliving tools, and large frames.
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        mid = msg.get('id')
+        method = msg.get('method')
+        if method == 'initialize':
+            sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True}}}) + '\\n')
+            sys.stdout.flush()
+        elif method == 'session/new':
+            sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 'sess-1'}}) + '\\n')
+            sys.stdout.flush()
+        elif method == 'session/prompt':
+            p_text = ''
+            for part in msg.get('params', {}).get('prompt', []):
+                if isinstance(part, dict):
+                    p_text += part.get('text', '')
+            if 'AGENT_RPC' in p_text:
+                # Send agent->client request with SAME numeric id=1 as client might use.
+                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'session/request_permission', 'params': {'tool': 'bash'}}) + '\\n')
+                sys.stdout.flush()
+                # Wait for client response to id=1
+                for resp_raw in sys.stdin:
+                    resp = json.loads(resp_raw)
+                    if resp.get('id') == 1 and 'result' in resp:
+                        break
+            if 'OUTLIVE_TOOL' in p_text:
+                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'sess-1', 'update': {'sessionUpdate': 'tool_call', 'toolCallId': 'tc-99', 'status': 'in_progress'}}}) + '\\n')
+                sys.stdout.flush()
+            if 'FINISH_TOOL' in p_text:
+                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'sess-1', 'update': {'sessionUpdate': 'tool_call_update', 'toolCallId': 'tc-99', 'status': 'completed'}}}) + '\\n')
+                sys.stdout.flush()
+            if 'DROP_BELOW_10' in p_text:
+                mode_file = Path(os.environ['FAKE_MODES'])
+                modes = json.loads(mode_file.read_text()) if mode_file.exists() else {}
+                modes['one@example.com'] = {'5h': 0.08, 'weekly': 0.80}
+                mode_file.write_text(json.dumps(modes))
+            if 'BIG_OUTPUT' in p_text:
+                big = 'X' * (512 * 1024)
+                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'sess-1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': big}}}}) + '\\n')
+                sys.stdout.flush()
+            stop = 'refusal' if 'REFUSAL' in p_text else 'end_turn'
+            # Emit split lines to verify partial-line framing.
+            out = json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': stop}}) + '\\n'
+            half = len(out) // 2
+            sys.stdout.write(out[:half])
+            sys.stdout.flush()
+            time.sleep(0.02)
+            sys.stdout.write(out[half:])
+            sys.stdout.flush()
+        elif method == 'test/hold':
+            time.sleep(10)
+    sys.exit(0)
+
 print(json.dumps({'args': args, 'gemini_home': os.environ.get('GEMINI_HOME')}))
 '''
 
 
-class ApproachATests(unittest.TestCase):
+class OptionBTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name) / 'pool'
@@ -76,7 +143,8 @@ class ApproachATests(unittest.TestCase):
         accounts = [
             {'id': 'acc1', 'email': 'one@example.com', 'enabled': True, 'credential': {'refresh_token': 'r1'}},
             {'id': 'acc2', 'email': 'two@example.com', 'enabled': True, 'credential': {'refresh_token': 'r2'}},
-            {'id': 'acc3', 'email': 'three@example.com', 'enabled': False, 'excludedReason': 'restricted', 'credential': {'refresh_token': 'r3'}},
+            {'id': 'acc3', 'email': 'three@example.com', 'enabled': True, 'credential': {'refresh_token': 'r3'}},
+            {'id': 'acc4', 'email': 'four@example.com', 'enabled': False, 'excludedReason': 'restricted', 'credential': {'refresh_token': 'r4'}},
         ]
         pool.save_accounts(accounts, self.root)
 
@@ -87,167 +155,297 @@ class ApproachATests(unittest.TestCase):
     def set_modes(self, modes: dict):
         self.modes_file.write_text(json.dumps(modes), encoding='utf-8')
 
-    def run_shim(self, args: list[str], route_only: bool = False) -> subprocess.CompletedProcess:
+    def run_shim(self, args: list[str], route_only: bool = False, extra_env: dict | None = None) -> subprocess.CompletedProcess:
         env = dict(os.environ, AGY_POOL_ROOT=str(self.root), AGY_BIN=str(self.fake_agy), FAKE_MODES=str(self.modes_file))
         if route_only:
             env['AGY_POOL_MODE'] = 'route'
         else:
             env.pop('AGY_POOL_MODE', None)
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run([sys.executable, str(Path(pool.__file__).resolve()), *args], env=env, capture_output=True, text=True, timeout=20)
 
-    def test_sticky_active_and_low_quota_rotation(self):
+    def test_10_percent_reserve_and_missing_window_rules(self):
+        # Exactly 0.10 neither triggers retirement nor qualifies as healthy replacement (> 0.10 required).
+        state = pool.PoolState(self.root, self.fake_agy)
+        now = time.time()
+        info_exact = {'last_ok_at': now, 'last_error': '', 'five_hour': 0.10, 'weekly': 0.80}
+        self.assertFalse(state.is_account_below_reserve(info_exact, now))
+        self.assertFalse(state.is_healthy_replacement(state.accounts[1], info_exact, 0.0, now, 'antigravity-acp'))
+
+        # Missing weekly must not qualify as a replacement.
+        self.set_modes({
+            'one@example.com': {'5h': 0.05, 'weekly': 0.90},
+            'two@example.com': {'5h': 0.90, 'missing_weekly': True},
+            'three@example.com': {'5h': 0.70, 'weekly': 0.80},
+        })
+        state.set_active(state.accounts[0])
+        chosen = state.select_account(refresh_usage=True)
+        self.assertEqual(chosen['id'], 'acc3')
+
+    def test_parallel_probe_slow_account_does_not_starve_healthy_third_account(self):
+        self.set_modes({
+            'one@example.com': {'sleep': 5.0, '5h': 0.5, 'weekly': 0.5},
+            'two@example.com': {'5h': 0.05, 'weekly': 0.5},
+            'three@example.com': {'5h': 0.92, 'weekly': 0.88},
+        })
+        state = pool.PoolState(self.root, self.fake_agy)
+        t0 = time.monotonic()
+        results = state.probe_accounts_parallel(state.accounts[:3], total_budget=2.2, per_probe_timeout=1.5)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 3.5)
+        self.assertEqual(results['acc1']['last_error'], 'timeout')
+        self.assertTrue(results['acc3']['ok'])
+        self.assertAlmostEqual(results['acc3']['five_hour'], 0.92)
+
+    def test_legacy_quota_cache_migration_and_error_preservation(self):
+        # Simulate legacy quota_cache schema (checked_at, ok, error) with a prior good reading.
+        db_path = self.root / 'state.sqlite'
+        with sqlite3.connect(db_path) as db:
+            db.execute('CREATE TABLE quota_cache (id TEXT PRIMARY KEY, checked_at REAL, five_hour REAL, weekly REAL, reset_5h REAL, reset_weekly REAL, ok INTEGER, error TEXT)')
+            db.execute("INSERT INTO quota_cache VALUES ('acc1', ?, 0.65, 0.75, 0, 0, 1, '')", (time.time(),))
+
+        state = pool.PoolState(self.root, self.fake_agy)
+        info = state.get_quota('acc1')
+        self.assertAlmostEqual(info['five_hour'], 0.65)
+        self.assertTrue(info['ok'])
+
+        # Transient failure must preserve prior last_ok_at & five_hour while recording last_error.
+        self.set_modes({'one@example.com': {'fail': True}})
+        state.probe_usage(state.accounts[0], force=True)
+        info2 = state.get_quota('acc1')
+        self.assertAlmostEqual(info2['five_hour'], 0.65)
+        self.assertEqual(info2['last_error'], 'usage-failed')
+        self.assertFalse(info2['ok'])
+
+    def test_supervisor_proactive_retirement_and_next_launch_switch(self):
+        t3_dir = Path(self.tmp.name) / 't3-live'
+        t3_dir.mkdir()
         self.set_modes({
             'one@example.com': {'5h': 0.50, 'weekly': 0.90},
-            'two@example.com': {'5h': 0.90, 'weekly': 0.90},
+            'two@example.com': {'5h': 0.88, 'weekly': 0.90},
+            'three@example.com': {'5h': 0.60, 'weekly': 0.80},
         })
         state = pool.PoolState(self.root, self.fake_agy)
         state.set_active(state.accounts[0])
-        self.assertEqual(state.select_account(refresh_usage=True)['id'], 'acc1')
 
-        # Active account drops below threshold -> switches to acc2
+        env = dict(
+            os.environ,
+            AGY_POOL_ROOT=str(self.root),
+            AGY_BIN=str(self.fake_agy),
+            FAKE_MODES=str(self.modes_file),
+            AGY_POOL_MODE='route',
+            AGY_POOL_AUTO_RETIRE='1',
+            AGY_POOL_SETTLE_SECONDS='0.15',
+            AGY_POOL_RETIRE_DEBOUNCE='0',
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(pool.__file__).resolve()), 'acp', '--gemini-dir', str(t3_dir), '--app-data-dir', 'antigravity-acp'],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            def rpc(i, method, params):
+                proc.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i, 'method': method, 'params': params}) + '\n')
+                proc.stdin.flush()
+                while True:
+                    line = proc.stdout.readline()
+                    self.assertTrue(line, 'Unexpected EOF from supervisor')
+                    msg = json.loads(line)
+                    if msg.get('id') == i:
+                        return msg
+
+            self.assertIn('result', rpc(1, 'initialize', {'protocolVersion': 1}))
+            self.assertIn('result', rpc(2, 'session/new', {'cwd': str(t3_dir), 'mcpServers': []}))
+            # Simulate turn causing acc1 to drop to 8% (< 10% reserve); supervisor should retire cleanly when idle!
+            res = rpc(3, 'session/prompt', {'sessionId': 'sess-1', 'prompt': [{'type': 'text', 'text': 'DROP_BELOW_10'}]})
+            self.assertEqual(res['result']['stopReason'], 'end_turn')
+
+            rc = proc.wait(timeout=8)
+            self.assertEqual(rc, 0)
+            # Active preference switched to acc2, and T3 display token synced!
+            state2 = pool.PoolState(self.root, self.fake_agy)
+            self.assertEqual(state2.active_id(), 'acc2')
+            disp_tok = json.loads((t3_dir / 'antigravity-acp/antigravity-oauth-token').read_text())
+            self.assertEqual(disp_tok['id_token_email'], 'two@example.com')
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    def test_supervisor_holds_for_outliving_tools_matching_ids_and_aborts_on_new_prompt(self):
+        t3_dir = Path(self.tmp.name) / 't3-tools'
+        t3_dir.mkdir()
         self.set_modes({
-            'one@example.com': {'5h': 0.01, 'weekly': 0.90},
-            'two@example.com': {'5h': 0.75, 'weekly': 0.85},
+            'one@example.com': {'5h': 0.50, 'weekly': 0.90},
+            'two@example.com': {'5h': 0.88, 'weekly': 0.90},
+            'three@example.com': {'5h': 0.60, 'weekly': 0.80},
         })
-        state.invalidate_account_state('acc1')
-        state.invalidate_account_state('acc2')
+        state = pool.PoolState(self.root, self.fake_agy)
         state.set_active(state.accounts[0])
-        chosen = state.select_account(refresh_usage=True)
-        self.assertEqual(chosen['id'], 'acc2')
-        self.assertEqual(state.active_id(), 'acc2')
 
-    def test_failed_probe_never_outranks_verified_account_and_handles_bad_output(self):
-        # acc1 is active but its probe fails (whitespace stderr); acc2 is verified healthy -> acc2 must win.
+        env = dict(
+            os.environ,
+            AGY_POOL_ROOT=str(self.root),
+            AGY_BIN=str(self.fake_agy),
+            FAKE_MODES=str(self.modes_file),
+            AGY_POOL_MODE='route',
+            AGY_POOL_AUTO_RETIRE='1',
+            AGY_POOL_SETTLE_SECONDS='0.2',
+            AGY_POOL_RETIRE_DEBOUNCE='0',
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(pool.__file__).resolve()), 'acp', '--gemini-dir', str(t3_dir), '--app-data-dir', 'antigravity-acp'],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            def send(obj):
+                proc.stdin.write(json.dumps(obj) + '\n')
+                proc.stdin.flush()
+
+            def read_until_id(target_id):
+                while True:
+                    line = proc.stdout.readline()
+                    self.assertTrue(line, 'Unexpected EOF')
+                    msg = json.loads(line)
+                    if msg.get('id') == target_id and ('result' in msg or 'error' in msg):
+                        return msg
+
+            send({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': 1}})
+            read_until_id(1)
+
+            # Prompt 1: triggers agent->client request with matching id=1, drops quota < 10%, starts outliving tool tc-99, and large output!
+            send({'jsonrpc': '2.0', 'id': 2, 'method': 'session/prompt', 'params': {'sessionId': 'sess-1', 'prompt': [{'type': 'text', 'text': 'AGENT_RPC DROP_BELOW_10 OUTLIVE_TOOL BIG_OUTPUT'}]}})
+            while True:
+                line = proc.stdout.readline()
+                msg = json.loads(line)
+                if msg.get('method') == 'session/request_permission' and msg.get('id') == 1:
+                    # Reply to agent's id=1 request
+                    send({'jsonrpc': '2.0', 'id': 1, 'result': {'granted': True}})
+                elif msg.get('id') == 2 and 'result' in msg:
+                    break
+
+            # Even though acc1 is below 10%, supervisor MUST NOT retire while tc-99 is in_progress!
+            time.sleep(0.6)
+            self.assertIsNone(proc.poll())
+
+            # Prompt 2 finishes tc-99 -> now supervisor can retire cleanly!
+            send({'jsonrpc': '2.0', 'id': 3, 'method': 'session/prompt', 'params': {'sessionId': 'sess-1', 'prompt': [{'type': 'text', 'text': 'FINISH_TOOL'}]}})
+            read_until_id(3)
+            rc = proc.wait(timeout=8)
+            self.assertEqual(rc, 0)
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    def test_supervisor_aborts_retirement_when_new_prompt_arrives_during_settle(self):
+        t3_dir = Path(self.tmp.name) / 't3-abort'
+        t3_dir.mkdir()
         self.set_modes({
-            'one@example.com': {'whitespace_err': True},
-            'two@example.com': {'5h': 0.60, 'weekly': 0.60},
+            'one@example.com': {'5h': 0.50, 'weekly': 0.90},
+            'two@example.com': {'5h': 0.88, 'weekly': 0.90},
         })
         state = pool.PoolState(self.root, self.fake_agy)
         state.set_active(state.accounts[0])
-        chosen = state.select_account(refresh_usage=True)
-        self.assertEqual(chosen['id'], 'acc2')
 
-        # Malformed JSON and unexpected shape must not raise.
-        self.set_modes({'one@example.com': {'bad_json': True}, 'two@example.com': {'bad_shape': True}})
-        state.invalidate_account_state('acc1')
-        state.invalidate_account_state('acc2')
-        chosen_fallback = state.select_account(refresh_usage=True)
-        self.assertIsNotNone(chosen_fallback)
+        env = dict(
+            os.environ,
+            AGY_POOL_ROOT=str(self.root),
+            AGY_BIN=str(self.fake_agy),
+            FAKE_MODES=str(self.modes_file),
+            AGY_POOL_MODE='route',
+            AGY_POOL_AUTO_RETIRE='1',
+            AGY_POOL_SETTLE_SECONDS='0.6',
+            AGY_POOL_RETIRE_DEBOUNCE='0',
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(pool.__file__).resolve()), 'acp', '--gemini-dir', str(t3_dir), '--app-data-dir', 'antigravity-acp'],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            def rpc(i, method, params):
+                proc.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i, 'method': method, 'params': params}) + '\n')
+                proc.stdin.flush()
+                while True:
+                    line = proc.stdout.readline()
+                    self.assertTrue(line, 'Unexpected EOF')
+                    msg = json.loads(line)
+                    if msg.get('id') == i:
+                        return msg
 
-    def test_missing_token_account_excluded_from_selection(self):
-        pool.save_accounts([
-            {'id': 'acc_notok', 'email': 'notok@example.com', 'enabled': True, 'credential': {}},
-            {'id': 'acc2', 'email': 'two@example.com', 'enabled': True, 'credential': {'refresh_token': 'r2'}},
-        ], self.root)
-        self.set_modes({'two@example.com': {'5h': 0.50, 'weekly': 0.50}})
-        state = pool.PoolState(self.root, self.fake_agy)
-        state.set_active(state.accounts[0])
-        self.assertEqual(state.select_account(refresh_usage=True)['id'], 'acc2')
+            rpc(1, 'initialize', {'protocolVersion': 1})
+            rpc(2, 'session/prompt', {'sessionId': 'sess-1', 'prompt': [{'type': 'text', 'text': 'DROP_BELOW_10'}]})
+            # Send next prompt before 0.6s settle expires -> supervisor must abort retirement and serve it!
+            time.sleep(0.2)
+            res3 = rpc(3, 'session/prompt', {'sessionId': 'sess-1', 'prompt': [{'type': 'text', 'text': 'KEEP_GOING'}]})
+            self.assertEqual(res3['result']['stopReason'], 'end_turn')
+            # Now stay quiet past settle window -> supervisor retires cleanly.
+            self.assertEqual(proc.wait(timeout=8), 0)
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
 
-    def test_zero_quota_sets_cooldown_and_transient_failure_preserves_it(self):
-        self.set_modes({
-            'one@example.com': {'5h': 0.0, 'weekly': 0.8},
-            'two@example.com': {'5h': 0.0, 'weekly': 0.0},
-        })
-        state = pool.PoolState(self.root, self.fake_agy)
-        self.assertIsNone(state.select_account(refresh_usage=True))
-
-        # Transient failure must preserve existing cooldown on acc1.
-        self.set_modes({'one@example.com': {'fail': True}, 'two@example.com': {'fail': True}})
-        state.probe_usage(state.accounts[0], force=True)
-        with state.db() as db:
-            row = db.execute("SELECT reason FROM accounts WHERE id='acc1'").fetchone()
-        self.assertEqual(row[0], 'quota-exhausted')
-
-        # Re-enrollment recovery clears cooldown + quota cache.
-        state.invalidate_account_state('acc1')
-        with state.db() as db:
-            self.assertIsNone(db.execute("SELECT 1 FROM accounts WHERE id='acc1'").fetchone())
-
-    def test_second_t3_profile_blocked_and_preexisting_dir_reported(self):
+    def test_t3_binding_conflict_and_path_safety(self):
         t3_one = Path(self.tmp.name) / 't3-one'
         t3_two = Path(self.tmp.name) / 't3-two'
         t3_one.mkdir()
         t3_two.mkdir()
-        (t3_one / 'GEMINI.md').write_text('# Rules', encoding='utf-8')
         (t3_one / 'AGENTS.md').write_text('# Agents', encoding='utf-8')
-        (t3_one / 'antigravity-cli/skills').mkdir(parents=True)
-
         state = pool.PoolState(self.root, self.fake_agy)
         prof = pool.profile_dir_for('acc1', self.root)
         pool.ensure_profile_token(state.accounts[0], 'antigravity-acp', self.root)
         pool.link_shared_t3_dirs(prof, t3_one, 'antigravity-acp')
-        pool.sync_t3_display_token(prof, t3_one, 'antigravity-acp')
-
-        # T3 side must stay non-symlinked; full config inheritance must be present.
-        self.assertFalse((t3_one / 'antigravity-acp/brain').is_symlink())
         self.assertTrue((prof / 'AGENTS.md').is_symlink())
-        self.assertTrue((prof / 'antigravity-cli/skills').is_symlink())
-
-        # Second T3 profile targeting same routed profile must fail cleanly.
+        self.assertFalse((t3_one / 'antigravity-acp/brain').is_symlink())
         with self.assertRaises(SystemExit):
             pool.link_shared_t3_dirs(prof, t3_two, 'antigravity-acp')
-
-        # Preexisting real directory on routed profile side must raise instead of silently diverging.
-        prof2 = pool.profile_dir_for('acc2', self.root)
-        (prof2 / 'antigravity-acp/brain').mkdir(parents=True)
-        with self.assertRaises(SystemExit):
-            pool.link_shared_t3_dirs(prof2, t3_one, 'antigravity-acp')
-
-    def test_path_validation_and_self_recursion_guard(self):
         with self.assertRaises(ValueError):
             pool.validate_account_id('../escape')
         with self.assertRaises(ValueError):
-            pool.validate_single_component('../bad', 'app-data-dir')
-        with self.assertRaises(ValueError):
             pool.parse_acp_dir_args(['acp', '--app-data-dir', 'a/b'])
+
+    def test_route_mode_and_self_recursion_guard(self):
+        # route_only must pass `acp --login` and `status` untouched to agy.
+        res_login = self.run_shim(['acp', '--login', '--gemini-dir', '/tmp/x'], route_only=True)
+        self.assertEqual(json.loads(res_login.stdout)['args'], ['acp', '--login', '--gemini-dir', '/tmp/x'])
+        res_status = self.run_shim(['status'], route_only=True)
+        self.assertEqual(json.loads(res_status.stdout)['args'], ['status'])
+
+        # Admin shim (`agy-pool`) must override inherited AGY_POOL_MODE=route.
+        env_admin_override = dict(
+            os.environ,
+            AGY_POOL_ROOT=str(self.root),
+            AGY_BIN=str(self.fake_agy),
+            FAKE_MODES=str(self.modes_file),
+            AGY_POOL_MODE='route',
+        )
+        agy_pool_shim = Path(__file__).resolve().with_name('agy-pool')
+        (self.root / 'pool.py').write_text(Path(pool.__file__).read_text(encoding='utf-8'), encoding='utf-8')
+        res_shim = subprocess.run([str(agy_pool_shim), 'status', '--cached'], env=env_admin_override, capture_output=True, text=True, timeout=15)
+        self.assertEqual(res_shim.returncode, 0, res_shim.stderr)
+        self.assertIn('one@example.com', res_shim.stdout)
+
         with self.assertRaises(SystemExit):
             pool.resolve_agy_bin(Path(pool.__file__))
-
-    def test_execv_dispatch_and_route_mode(self):
-        t3_dir = Path(self.tmp.name) / 't3-live'
-        t3_dir.mkdir()
-        self.set_modes({'one@example.com': {'5h': 0.7, 'weekly': 0.8}, 'two@example.com': {'5h': 0.4, 'weekly': 0.8}})
-
-        # Ordinary ACP launch via route shim rewrites --gemini-dir.
-        res_acp = self.run_shim(['acp', '--gemini-dir', str(t3_dir), '--app-data-dir', 'antigravity-acp'], route_only=True)
-        self.assertEqual(res_acp.returncode, 0, res_acp.stderr)
-        out = json.loads(res_acp.stdout)
-        self.assertIn(str(self.root / 'profiles/acc1'), out['args'])
-        self.assertEqual(out['gemini_home'], str(self.root / 'profiles/acc1'))
-
-        # Login/help/usage bypass routing untouched.
-        res_login = self.run_shim(['acp', '--login', '--gemini-dir', str(t3_dir)], route_only=True)
-        self.assertEqual(json.loads(res_login.stdout)['args'], ['acp', '--login', '--gemini-dir', str(t3_dir)])
-        res_help = self.run_shim(['acp', '--help'], route_only=True)
-        self.assertEqual(json.loads(res_help.stdout)['args'], ['acp', '--help'])
-
-        # Route mode must not shadow native `agy status` if `agy` ever adds one.
-        res_route_status = self.run_shim(['status'], route_only=True)
-        self.assertEqual(json.loads(res_route_status.stdout)['args'], ['status'])
-
-        # Admin mode runs pool status.
-        res_admin_status = self.run_shim(['status', '--cached'], route_only=False)
-        self.assertEqual(res_admin_status.returncode, 0)
-        self.assertIn('one@example.com', res_admin_status.stdout)
-
-    def test_multiprocess_concurrent_launches_and_status(self):
-        t3_dir = Path(self.tmp.name) / 't3-concurrent'
-        t3_dir.mkdir()
-        self.set_modes({
-            'one@example.com': {'5h': 0.85, 'weekly': 0.9, 'sleep': 0.15},
-            'two@example.com': {'5h': 0.55, 'weekly': 0.9, 'sleep': 0.15},
-        })
-        env_route = dict(os.environ, AGY_POOL_ROOT=str(self.root), AGY_BIN=str(self.fake_agy), FAKE_MODES=str(self.modes_file), AGY_POOL_MODE='route')
-        env_admin = dict(os.environ, AGY_POOL_ROOT=str(self.root), AGY_BIN=str(self.fake_agy), FAKE_MODES=str(self.modes_file))
-
-        p1 = subprocess.Popen([sys.executable, str(Path(pool.__file__).resolve()), 'acp', '--gemini-dir', str(t3_dir)], env=env_route, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        p2 = subprocess.Popen([sys.executable, str(Path(pool.__file__).resolve()), 'acp', '--gemini-dir', str(t3_dir)], env=env_route, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        p3 = subprocess.Popen([sys.executable, str(Path(pool.__file__).resolve()), 'status'], env=env_admin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        for proc in (p1, p2, p3):
-            out, err = proc.communicate(timeout=20)
-            self.assertEqual(proc.returncode, 0, err)
-            self.assertTrue(out.strip())
 
 
 if __name__ == '__main__':

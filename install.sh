@@ -30,7 +30,7 @@ if [ -z "$AGY_FOUND" ] || [ ! -x "$AGY_FOUND" ]; then
 fi
 
 case "$AGY_FOUND" in
-    "$POOL_ROOT/agy")
+    "$POOL_ROOT/agy"|"$BIN_DIR/agy-pool")
         printf 'Error: resolved `agy` (%s) is the pool wrapper itself; set AGY_BIN to the real `agy` binary.\n' "$AGY_FOUND" >&2
         exit 1
         ;;
@@ -39,11 +39,19 @@ esac
 mkdir -p "$POOL_ROOT" "$BIN_DIR"
 chmod 700 "$POOL_ROOT"
 
-cp "$SCRIPT_DIR/pool.py" "$POOL_ROOT/pool.py"
-cp "$SCRIPT_DIR/agy" "$POOL_ROOT/agy"
-cp "$SCRIPT_DIR/agy-pool" "$BIN_DIR/agy-pool"
+atomic_install() {
+    src="$1"
+    dst="$2"
+    mode="$3"
+    tmp="${dst}.tmp.$$"
+    cp "$src" "$tmp"
+    chmod "$mode" "$tmp"
+    mv -f "$tmp" "$dst"
+}
 
-chmod 755 "$POOL_ROOT/pool.py" "$POOL_ROOT/agy" "$BIN_DIR/agy-pool"
+atomic_install "$SCRIPT_DIR/pool.py" "$POOL_ROOT/pool.py" 755
+atomic_install "$SCRIPT_DIR/agy" "$POOL_ROOT/agy" 755
+atomic_install "$SCRIPT_DIR/agy-pool" "$BIN_DIR/agy-pool" 755
 
 printf 'Installed t3-antigravity-pool:\n'
 printf '  Pool root:  %s\n' "$POOL_ROOT"

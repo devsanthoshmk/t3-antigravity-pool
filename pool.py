@@ -1,38 +1,65 @@
 #!/usr/bin/env python3
-"""Native per-session profile router for the Antigravity CLI (`agy`).
+"""Native per-session profile router & idle-boundary supervisor for Antigravity (`agy`).
 
-Routes each new `agy acp` session to an isolated `--gemini-dir` account profile
-with remaining quota, letting `agy` handle OAuth refresh, project lookup,
-headers, and upstream Cloud Code requests completely natively.
+Routes each `agy acp` session to an isolated `--gemini-dir` account profile with
+remaining quota while keeping `agy` unmodified for OAuth refresh, project lookup,
+headers, and upstream Cloud Code requests. When enabled, the ACP stdio supervisor
+monitors settled turn boundaries and retires idle sessions once the current
+account drops below the configured quota reserve so T3 Code relaunches seamlessly
+on a healthier account on the next turn.
 """
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import ctypes
 from datetime import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import secrets
+import selectors
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = Path(os.environ.get('AGY_POOL_ROOT') or Path(__file__).resolve().parent)
-PROFILES_DIR = ROOT / 'profiles'
 SHARED_SUBDIRS = ('brain', 'conversations', 'mcp', 'builtin')
 SHARED_ROOT_ITEMS = ('GEMINI.md', 'AGENTS.md', 'config')
-USAGE_CACHE_TTL = int(os.environ.get('AGY_POOL_USAGE_TTL', '120'))
-FAILURE_CACHE_TTL = int(os.environ.get('AGY_POOL_FAILURE_TTL', '30'))
-LAUNCH_PROBE_TIMEOUT = float(os.environ.get('AGY_POOL_LAUNCH_PROBE_TIMEOUT', '10'))
-LAUNCH_TOTAL_BUDGET = float(os.environ.get('AGY_POOL_LAUNCH_BUDGET', '18'))
-CLI_PROBE_TIMEOUT = float(os.environ.get('AGY_POOL_CLI_PROBE_TIMEOUT', '30'))
-MIN_REMAINING = float(os.environ.get('AGY_POOL_MIN_REMAINING', '0.02'))
+
+USAGE_CACHE_TTL = max(1, int(os.environ.get('AGY_POOL_USAGE_TTL', '120')))
+FAILURE_CACHE_TTL = max(1, int(os.environ.get('AGY_POOL_FAILURE_TTL', '30')))
+LAUNCH_PROBE_TIMEOUT = max(1.0, float(os.environ.get('AGY_POOL_LAUNCH_PROBE_TIMEOUT', '8')))
+LAUNCH_TOTAL_BUDGET = max(2.0, float(os.environ.get('AGY_POOL_LAUNCH_BUDGET', '12')))
+CLI_PROBE_TIMEOUT = max(1.0, float(os.environ.get('AGY_POOL_CLI_PROBE_TIMEOUT', '30')))
+RETIRE_PROBE_DEBOUNCE = max(0.0, float(os.environ.get('AGY_POOL_RETIRE_DEBOUNCE', '30')))
+SETTLE_QUIET_SECONDS = max(0.05, float(os.environ.get('AGY_POOL_SETTLE_SECONDS', '1.5')))
+AUTO_RETIRE_DEFAULT = os.environ.get('AGY_POOL_AUTO_RETIRE', '1') != '0'
+
 SAFE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 UNUSABLE_ERRORS = {'missing-token', 'invalid-token', 'invalid-app-data-dir'}
+QUOTA_TEXT_HINT_RE = re.compile(r'(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|\b429\b|quota|rate.?limit)', re.IGNORECASE)
+
+
+def parse_min_remaining(raw: str | None = None) -> float:
+    val = os.environ.get('AGY_POOL_MIN_REMAINING', '0.10') if raw is None else raw
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError) as exc:
+        raise SystemExit(f'Invalid AGY_POOL_MIN_REMAINING ({val!r}): {exc}') from exc
+    if not math.isfinite(parsed) or parsed < 0.0 or parsed >= 1.0:
+        raise SystemExit(f'AGY_POOL_MIN_REMAINING must be finite in [0.0, 1.0), got {parsed!r}')
+    return parsed
+
+
+MIN_REMAINING = parse_min_remaining()
 
 
 def validate_single_component(value: str, label: str) -> str:
@@ -73,9 +100,19 @@ def open_private_lock(path: Path):
 
 
 @contextmanager
-def file_lock(path: Path):
+def file_lock(path: Path, deadline: float | None = None):
     with open_private_lock(path) as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        if deadline is None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f'Timed out waiting for lock {path.name}')
+                    time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
         try:
             yield
         finally:
@@ -105,10 +142,7 @@ def resolve_agy_bin(agy_override: Path | str | None = None) -> Path:
         candidate = Path(raw).expanduser()
     else:
         found = shutil.which('agy')
-        if found:
-            candidate = Path(found)
-        else:
-            candidate = Path.home() / '.local/bin/agy'
+        candidate = Path(found) if found else (Path.home() / '.local/bin/agy')
 
     if not candidate.exists():
         raise SystemExit(f'Antigravity CLI binary not found: {candidate}')
@@ -116,7 +150,11 @@ def resolve_agy_bin(agy_override: Path | str | None = None) -> Path:
         raise SystemExit(f'Antigravity CLI binary is not executable: {candidate}')
 
     resolved = candidate.resolve()
-    self_paths = {Path(__file__).resolve(), (ROOT / 'agy').resolve()}
+    self_paths = {
+        Path(__file__).resolve(),
+        (ROOT / 'agy').resolve(),
+        (Path.home() / '.local/bin/agy-pool').resolve(),
+    }
     if resolved in self_paths:
         raise SystemExit(f'AGY_BIN points back to the pool wrapper ({resolved}); set AGY_BIN to the real `agy` binary.')
     return candidate
@@ -193,7 +231,6 @@ def ensure_profile_token(account: dict, app_data_dir: str = 'antigravity-acp', r
 
 
 def validate_t3_managed_dirs(t3_dir: Path, safe_app_dir: str) -> None:
-    """Verify T3's profile dirs are real (non-symlinked) so antigravityManagedPath succeeds."""
     if t3_dir.is_symlink():
         raise SystemExit(f'Refusing symlinked T3 profile directory: {t3_dir}')
     t3_app = t3_dir / safe_app_dir
@@ -239,7 +276,6 @@ def _ensure_symlink(link: Path, target: Path, label: str) -> None:
 
 
 def link_shared_t3_dirs(profile: Path, t3_dir: Path, app_data_dir: str) -> None:
-    """Keep T3 brain/conversations/skills shared while isolating tokens and state."""
     safe_app_dir = validate_single_component(app_data_dir, 'app-data-dir')
     t3_resolved = t3_dir.resolve()
     if profile.resolve() == t3_resolved:
@@ -259,7 +295,6 @@ def link_shared_t3_dirs(profile: Path, t3_dir: Path, app_data_dir: str) -> None:
         target.mkdir(parents=True, exist_ok=True, mode=0o755)
         _ensure_symlink(prof_app / name, target, f'{safe_app_dir}/{name}')
 
-    # Inherit optional T3 antigravity-cli/skills when present.
     t3_cli_skills = t3_resolved / 'antigravity-cli/skills'
     if t3_cli_skills.exists() and not t3_cli_skills.is_symlink():
         prof_cli = profile / 'antigravity-cli'
@@ -273,7 +308,6 @@ def link_shared_t3_dirs(profile: Path, t3_dir: Path, app_data_dir: str) -> None:
 
 
 def sync_t3_display_token(profile: Path, t3_dir: Path, app_data_dir: str) -> None:
-    """Best-effort mirror of the active account token for T3's usage card."""
     safe_app_dir = validate_single_component(app_data_dir, 'app-data-dir')
     t3_resolved = t3_dir.resolve()
     if profile.resolve() == t3_resolved:
@@ -289,54 +323,138 @@ def sync_t3_display_token(profile: Path, t3_dir: Path, app_data_dir: str) -> Non
         sys.stderr.write(f'agy-pool warning: could not sync T3 display token ({type(exc).__name__})\n')
 
 
+def _valid_fraction(value) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        f = float(value)
+        if math.isfinite(f) and 0.0 <= f <= 1.0:
+            return f
+    return None
+
+
 def parse_usage_json(stdout: str, now: float) -> dict:
     try:
         payload = json.loads(stdout)
     except ValueError:
-        return {'checked_at': now, 'ok': False, 'error': 'invalid-usage-json'}
+        return {'last_attempt_at': now, 'ok': False, 'last_error': 'invalid-json'}
     if not isinstance(payload, dict):
-        return {'checked_at': now, 'ok': False, 'error': 'unexpected-usage-shape'}
+        return {'last_attempt_at': now, 'ok': False, 'last_error': 'unexpected-shape'}
     if payload.get('status') != 'SUCCESS':
-        return {'checked_at': now, 'ok': False, 'error': str(payload.get('status') or 'failed')[:120]}
+        return {'last_attempt_at': now, 'ok': False, 'last_error': 'non-success-status'}
 
     cmd = payload.get('command')
     data = cmd.get('data') if isinstance(cmd, dict) else None
     groups = data.get('groups') if isinstance(data, dict) else None
     if not isinstance(groups, list):
-        return {'checked_at': now, 'ok': False, 'error': 'missing-usage-groups'}
+        return {'last_attempt_at': now, 'ok': False, 'last_error': 'unexpected-shape'}
 
+    parsed_groups = []
     five_hour = None
     weekly = None
     reset_5h = 0.0
     reset_weekly = 0.0
+
     for group in groups:
         if not isinstance(group, dict):
             continue
         buckets = group.get('buckets')
         if not isinstance(buckets, list):
             continue
+        group_name = str(group.get('name') or '')
+        g_5h = None
+        g_weekly = None
+        g_r5 = 0.0
+        g_rw = 0.0
         for bucket in buckets:
             if not isinstance(bucket, dict):
                 continue
             window = bucket.get('window')
-            frac = bucket.get('remaining_fraction')
+            frac = _valid_fraction(bucket.get('remaining_fraction'))
             reset = parse_iso_timestamp(bucket.get('reset_time'))
-            if window == '5h' and isinstance(frac, (int, float)) and not isinstance(frac, bool):
-                five_hour = float(frac) if five_hour is None else min(five_hour, float(frac))
-                reset_5h = max(reset_5h, reset)
-            elif window == 'weekly' and isinstance(frac, (int, float)) and not isinstance(frac, bool):
-                weekly = float(frac) if weekly is None else min(weekly, float(frac))
-                reset_weekly = max(reset_weekly, reset)
+            if window == '5h' and frac is not None:
+                g_5h = frac if g_5h is None else min(g_5h, frac)
+                g_r5 = max(g_r5, reset)
+            elif window == 'weekly' and frac is not None:
+                g_weekly = frac if g_weekly is None else min(g_weekly, frac)
+                g_rw = max(g_rw, reset)
+        if g_5h is not None or g_weekly is not None:
+            parsed_groups.append({
+                'name': group_name,
+                'five_hour': g_5h,
+                'weekly': g_weekly,
+                'reset_5h': g_r5,
+                'reset_weekly': g_rw,
+            })
+            if g_5h is not None:
+                five_hour = g_5h if five_hour is None else min(five_hour, g_5h)
+                reset_5h = max(reset_5h, g_r5)
+            if g_weekly is not None:
+                weekly = g_weekly if weekly is None else min(weekly, g_weekly)
+                reset_weekly = max(reset_weekly, g_rw)
+
+    if not parsed_groups:
+        return {'last_attempt_at': now, 'ok': False, 'last_error': 'missing-usage-buckets'}
 
     return {
-        'checked_at': now,
+        'last_ok_at': now,
+        'last_attempt_at': now,
         'five_hour': five_hour,
         'weekly': weekly,
         'reset_5h': reset_5h,
         'reset_weekly': reset_weekly,
+        'groups_json': json.dumps(parsed_groups),
         'ok': True,
-        'error': '',
+        'last_error': '',
     }
+
+
+def _child_pdeathsig_preexec():
+    """On Linux, ensure child receives SIGTERM if parent supervisor dies (even on SIGKILL)."""
+    if not sys.platform.startswith('linux'):
+        return
+    try:
+        libc = ctypes.CDLL('libc.so.6', use_errno=True)
+        PR_SET_PDEATHSIG = 1
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def _make_preexec(new_session: bool):
+    def _preexec():
+        if new_session:
+            os.setsid()
+        _child_pdeathsig_preexec()
+    return _preexec
+
+
+def _terminate_proc_group(proc: subprocess.Popen, grace: float = 1.5) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=grace)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=1.0)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def run_isolated_usage_probe(token_payload: dict, agy_bin: Path, timeout: float) -> tuple[dict, dict | None]:
@@ -353,16 +471,30 @@ def run_isolated_usage_probe(token_payload: dict, agy_bin: Path, timeout: float)
         env['AGY_CLI_DISABLE_AUTO_UPDATE'] = 'true'
         env['AGY_ACP_FORCE_FILE_STORAGE'] = '1'
 
+        proc = subprocess.Popen(
+            [str(agy_bin), 'usage', '--json'],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            preexec_fn=_make_preexec(new_session=True),
+        )
         try:
-            proc = subprocess.run(
-                [str(agy_bin), 'usage', '--json'],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return {'checked_at': now, 'ok': False, 'error': type(exc).__name__}, None
+            stdout, _stderr = proc.communicate(timeout=max(0.5, timeout))
+        except subprocess.TimeoutExpired:
+            _terminate_proc_group(proc, grace=0.5)
+            return {'last_attempt_at': now, 'ok': False, 'last_error': 'timeout'}, None
+        except OSError:
+            _terminate_proc_group(proc, grace=0.5)
+            return {'last_attempt_at': now, 'ok': False, 'last_error': 'spawn-error'}, None
+        finally:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
         updated_token = None
         if usage_tok.exists():
@@ -372,12 +504,9 @@ def run_isolated_usage_probe(token_payload: dict, agy_bin: Path, timeout: float)
                 updated_token = None
 
         if proc.returncode != 0:
-            raw_diag = (proc.stderr or proc.stdout or '').strip()
-            lines = raw_diag.splitlines()
-            err = lines[0][:160] if lines else 'usage-failed'
-            return {'checked_at': now, 'ok': False, 'error': err}, updated_token
+            return {'last_attempt_at': now, 'ok': False, 'last_error': 'usage-failed'}, updated_token
 
-        return parse_usage_json(proc.stdout, now), updated_token
+        return parse_usage_json(stdout, now), updated_token
 
 
 class PoolState:
@@ -386,26 +515,48 @@ class PoolState:
         ensure_private_dir(self.root)
         self.agy_bin = resolve_agy_bin(agy_bin)
         self.accounts = load_accounts(self.root)
+        self._init_db()
+
+    def _init_db(self) -> None:
         with self.db() as db:
             db.execute('CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, until REAL DEFAULT 0, reason TEXT DEFAULT \'\')')
             db.execute('CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS events (at REAL, account TEXT, endpoint TEXT, outcome TEXT)')
             db.execute('''CREATE TABLE IF NOT EXISTS quota_cache (
                 id TEXT PRIMARY KEY,
-                checked_at REAL DEFAULT 0,
+                last_ok_at REAL DEFAULT 0,
+                last_attempt_at REAL DEFAULT 0,
                 five_hour REAL,
                 weekly REAL,
                 reset_5h REAL DEFAULT 0,
                 reset_weekly REAL DEFAULT 0,
-                ok INTEGER DEFAULT 0,
-                error TEXT DEFAULT ''
+                groups_json TEXT DEFAULT '[]',
+                last_error TEXT DEFAULT ''
             )''')
+            # Idempotent migration from legacy quota_cache columns (checked_at, ok, error).
+            cols = {row[1] for row in db.execute('PRAGMA table_info(quota_cache)').fetchall()}
+            migrations = {
+                'last_ok_at': 'REAL DEFAULT 0',
+                'last_attempt_at': 'REAL DEFAULT 0',
+                'groups_json': "TEXT DEFAULT '[]'",
+                'last_error': "TEXT DEFAULT ''",
+            }
+            for col, ddl in migrations.items():
+                if col not in cols:
+                    db.execute(f'ALTER TABLE quota_cache ADD COLUMN {col} {ddl}')
+            if 'checked_at' in cols and 'ok' in cols:
+                db.execute(
+                    'UPDATE quota_cache SET '
+                    'last_ok_at = CASE WHEN ok = 1 AND last_ok_at = 0 THEN checked_at ELSE last_ok_at END, '
+                    'last_attempt_at = CASE WHEN last_attempt_at = 0 THEN checked_at ELSE last_attempt_at END, '
+                    "last_error = CASE WHEN last_error = '' AND error IS NOT NULL THEN error ELSE last_error END"
+                )
         db_path = self.root / 'state.sqlite'
         if db_path.exists() and not db_path.is_symlink():
             os.chmod(db_path, 0o600)
 
-    def db(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.root / 'state.sqlite', timeout=15)
+    def db(self, timeout: float = 5.0) -> sqlite3.Connection:
+        return sqlite3.connect(self.root / 'state.sqlite', timeout=max(0.5, timeout))
 
     def active_id(self) -> str | None:
         with self.db() as db:
@@ -437,36 +588,79 @@ class PoolState:
     def get_quota(self, account_id: str) -> dict | None:
         with self.db() as db:
             row = db.execute(
-                'SELECT checked_at, five_hour, weekly, reset_5h, reset_weekly, ok, error FROM quota_cache WHERE id = ?',
+                'SELECT last_ok_at, last_attempt_at, five_hour, weekly, reset_5h, reset_weekly, groups_json, last_error '
+                'FROM quota_cache WHERE id = ?',
                 (account_id,),
             ).fetchone()
         if not row:
             return None
         return {
-            'checked_at': row[0],
-            'five_hour': row[1],
-            'weekly': row[2],
-            'reset_5h': row[3],
-            'reset_weekly': row[4],
-            'ok': bool(row[5]),
-            'error': row[6],
+            'last_ok_at': row[0] or 0.0,
+            'last_attempt_at': row[1] or 0.0,
+            'five_hour': row[2],
+            'weekly': row[3],
+            'reset_5h': row[4] or 0.0,
+            'reset_weekly': row[5] or 0.0,
+            'groups_json': row[6] or '[]',
+            'last_error': row[7] or '',
+            'ok': bool(row[0]) and not row[7],
         }
 
-    def save_quota(self, account_id: str, info: dict) -> None:
-        with self.db() as db:
-            db.execute(
-                'INSERT OR REPLACE INTO quota_cache VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-                (
-                    account_id,
-                    info.get('checked_at', time.time()),
-                    info.get('five_hour'),
-                    info.get('weekly'),
-                    info.get('reset_5h', 0.0),
-                    info.get('reset_weekly', 0.0),
-                    1 if info.get('ok') else 0,
-                    info.get('error', ''),
-                ),
-            )
+    def save_quota_result(self, account_id: str, result: dict, deadline: float | None = None) -> None:
+        timeout = 5.0 if deadline is None else max(0.5, deadline - time.monotonic())
+        with self.db(timeout=timeout) as db:
+            existing = db.execute(
+                'SELECT last_ok_at, five_hour, weekly, reset_5h, reset_weekly, groups_json FROM quota_cache WHERE id = ?',
+                (account_id,),
+            ).fetchone()
+            if result.get('ok'):
+                five_h = result.get('five_hour')
+                weekly = result.get('weekly')
+                r5 = result.get('reset_5h', 0.0)
+                rw = result.get('reset_weekly', 0.0)
+                db.execute(
+                    'INSERT OR REPLACE INTO quota_cache '
+                    '(id, last_ok_at, last_attempt_at, five_hour, weekly, reset_5h, reset_weekly, groups_json, last_error) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        account_id,
+                        result['last_ok_at'],
+                        result['last_attempt_at'],
+                        five_h,
+                        weekly,
+                        r5,
+                        rw,
+                        result.get('groups_json', '[]'),
+                        '',
+                    ),
+                )
+                if (five_h is not None and five_h <= 0.0) or (weekly is not None and weekly <= 0.0):
+                    exhaust_until = max(
+                        r5 if (five_h is not None and five_h <= 0.0) else 0.0,
+                        rw if (weekly is not None and weekly <= 0.0) else 0.0,
+                        time.time() + 300,
+                    )
+                    db.execute('INSERT OR REPLACE INTO accounts VALUES (?, ?, ?)', (account_id, exhaust_until, 'quota-exhausted'))
+                else:
+                    db.execute('DELETE FROM accounts WHERE id = ?', (account_id,))
+            else:
+                # Preserve prior good reading and cooldown on transient probe failure.
+                db.execute(
+                    'INSERT OR REPLACE INTO quota_cache '
+                    '(id, last_ok_at, last_attempt_at, five_hour, weekly, reset_5h, reset_weekly, groups_json, last_error) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        account_id,
+                        existing[0] if existing else 0.0,
+                        result.get('last_attempt_at', time.time()),
+                        existing[1] if existing else None,
+                        existing[2] if existing else None,
+                        existing[3] if existing else 0.0,
+                        existing[4] if existing else 0.0,
+                        existing[5] if existing else '[]',
+                        result.get('last_error', 'usage-failed'),
+                    ),
+                )
 
     def probe_usage(
         self,
@@ -474,133 +668,627 @@ class PoolState:
         app_data_dir: str = 'antigravity-acp',
         force: bool = False,
         ttl: int = USAGE_CACHE_TTL,
+        deadline: float | None = None,
         timeout: float = CLI_PROBE_TIMEOUT,
     ) -> dict:
         acct_id = validate_account_id(account['id'])
+        eff_deadline = deadline if deadline is not None else (time.monotonic() + timeout)
         lock_path = self.root / 'locks' / f'{acct_id}.lock'
-        with file_lock(lock_path):
-            cached = self.get_quota(acct_id)
-            now = time.time()
-            if not force and cached:
-                age = now - cached['checked_at']
-                if cached['ok'] and age < ttl:
-                    return cached
-                if not cached['ok'] and cached.get('error') not in UNUSABLE_ERRORS and age < FAILURE_CACHE_TTL:
-                    return cached
+        try:
+            with file_lock(lock_path, deadline=eff_deadline):
+                cached = self.get_quota(acct_id)
+                now = time.time()
+                if not force and cached:
+                    if cached['last_ok_at'] and not cached['last_error'] and (now - cached['last_ok_at']) < ttl:
+                        return cached
+                    if cached['last_error'] and cached['last_error'] not in UNUSABLE_ERRORS and (now - cached['last_attempt_at']) < FAILURE_CACHE_TTL:
+                        return cached
 
-            try:
-                token_path = ensure_profile_token(account, app_data_dir, self.root)
-            except (OSError, ValueError):
-                info = {'checked_at': now, 'ok': False, 'error': 'invalid-app-data-dir'}
-                self.save_quota(acct_id, info)
-                return info
+                remaining = eff_deadline - time.monotonic()
+                if remaining <= 0.25:
+                    res = {'last_attempt_at': now, 'ok': False, 'last_error': 'timeout'}
+                    self.save_quota_result(acct_id, res, deadline=eff_deadline)
+                    return self.get_quota(acct_id) or res
 
-            if token_path is None:
-                info = {'checked_at': now, 'ok': False, 'error': 'missing-token'}
-                self.save_quota(acct_id, info)
-                return info
+                try:
+                    token_path = ensure_profile_token(account, app_data_dir, self.root)
+                except (OSError, ValueError):
+                    res = {'last_attempt_at': now, 'ok': False, 'last_error': 'invalid-app-data-dir'}
+                    self.save_quota_result(acct_id, res, deadline=eff_deadline)
+                    return self.get_quota(acct_id) or res
 
-            try:
-                token_payload = json.loads(token_path.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                info = {'checked_at': now, 'ok': False, 'error': 'invalid-token'}
-                self.save_quota(acct_id, info)
-                return info
+                if token_path is None:
+                    res = {'last_attempt_at': now, 'ok': False, 'last_error': 'missing-token'}
+                    self.save_quota_result(acct_id, res, deadline=eff_deadline)
+                    return self.get_quota(acct_id) or res
 
-            info, _updated = run_isolated_usage_probe(token_payload, self.agy_bin, timeout)
-            self.save_quota(acct_id, info)
+                try:
+                    token_payload = json.loads(token_path.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    res = {'last_attempt_at': now, 'ok': False, 'last_error': 'invalid-token'}
+                    self.save_quota_result(acct_id, res, deadline=eff_deadline)
+                    return self.get_quota(acct_id) or res
 
-            if info.get('ok'):
-                five_hour = info.get('five_hour')
-                weekly = info.get('weekly')
-                if (five_hour is not None and five_hour <= 0.0) or (weekly is not None and weekly <= 0.0):
-                    exhaust_until = max(
-                        info.get('reset_5h', 0.0) if (five_hour is not None and five_hour <= 0.0) else 0.0,
-                        info.get('reset_weekly', 0.0) if (weekly is not None and weekly <= 0.0) else 0.0,
-                        time.time() + 300,
-                    )
-                    self.set_cooldown(acct_id, exhaust_until, 'quota-exhausted')
-                else:
-                    self.clear_cooldown(acct_id)
-            return info
+                probe_timeout = min(timeout, max(0.5, eff_deadline - time.monotonic()))
+                res, _updated = run_isolated_usage_probe(token_payload, self.agy_bin, probe_timeout)
+                self.save_quota_result(acct_id, res, deadline=eff_deadline)
+                return self.get_quota(acct_id) or res
+        except TimeoutError:
+            res = {'last_attempt_at': time.time(), 'ok': False, 'last_error': 'timeout'}
+            return self.get_quota(acct_id) or res
 
-    def select_account(self, app_data_dir: str = 'antigravity-acp', refresh_usage: bool = True) -> dict | None:
+    def probe_accounts_parallel(
+        self,
+        accounts: list[dict],
+        app_data_dir: str = 'antigravity-acp',
+        force: bool = False,
+        total_budget: float = LAUNCH_TOTAL_BUDGET,
+        per_probe_timeout: float = LAUNCH_PROBE_TIMEOUT,
+    ) -> dict[str, dict]:
+        if not accounts:
+            return {}
+        deadline = time.monotonic() + total_budget
+        results: dict[str, dict] = {}
+        executor = ThreadPoolExecutor(max_workers=min(4, len(accounts)))
+        futures = {
+            executor.submit(
+                self.probe_usage,
+                acct,
+                app_data_dir,
+                force,
+                USAGE_CACHE_TTL,
+                deadline,
+                per_probe_timeout,
+            ): acct['id']
+            for acct in accounts
+        }
+        try:
+            wait_cap = max(0.5, (deadline - time.monotonic()) + 0.5)
+            end_at = time.monotonic() + wait_cap
+            for fut, acct_id in futures.items():
+                left = max(0.05, end_at - time.monotonic())
+                try:
+                    results[acct_id] = fut.result(timeout=left)
+                except Exception:
+                    results[acct_id] = self.get_quota(acct_id) or {'ok': False, 'last_error': 'timeout'}
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+        return results
+
+    def is_account_below_reserve(self, info: dict | None, now: float) -> bool:
+        if not info or not info.get('last_ok_at'):
+            return False
+        if (now - info['last_ok_at']) > max(USAGE_CACHE_TTL * 3, 600):
+            return False
+        five_h = info.get('five_hour')
+        wk = info.get('weekly')
+        return (five_h is not None and five_h < MIN_REMAINING) or (wk is not None and wk < MIN_REMAINING)
+
+    def is_healthy_replacement(self, acct: dict, info: dict | None, cooldown_until: float, now: float, app_data_dir: str) -> bool:
+        if not acct.get('enabled', True) or cooldown_until > now:
+            return False
+        if not info or info.get('last_error') or not info.get('last_ok_at'):
+            return False
+        if (now - info['last_ok_at']) > max(USAGE_CACHE_TTL * 2, 300):
+            return False
+        five_h = info.get('five_hour')
+        wk = info.get('weekly')
+        if five_h is None or wk is None:
+            return False
+        if cooldown_until > 0 and info['last_ok_at'] <= cooldown_until:
+            return False
+        return five_h > MIN_REMAINING and wk > MIN_REMAINING
+
+    def select_account(
+        self,
+        app_data_dir: str = 'antigravity-acp',
+        refresh_usage: bool = True,
+        expected_active: str | None = None,
+    ) -> dict | None:
         enabled = [a for a in self.accounts if a.get('enabled', True)]
         if not enabled:
             return None
+
+        if refresh_usage:
+            self.probe_accounts_parallel(enabled, app_data_dir=app_data_dir, force=False)
 
         now = time.time()
         with self.db() as db:
             cooldowns = {r[0]: (r[1], r[2]) for r in db.execute('SELECT id, until, reason FROM accounts')}
 
         active_id = self.active_id()
-        # Probe active account first if refresh_usage is enabled, staying within total launch budget.
-        ordered_enabled = sorted(enabled, key=lambda a: a['id'] != active_id)
-        deadline = time.monotonic() + LAUNCH_TOTAL_BUDGET
-        quotas: dict[str, dict] = {}
-        for acct in ordered_enabled:
-            cached = self.get_quota(acct['id']) or {}
-            if not refresh_usage:
-                quotas[acct['id']] = cached
-                continue
-            remaining_budget = deadline - time.monotonic()
-            if remaining_budget <= 1.0:
-                quotas[acct['id']] = cached
-                continue
-            quotas[acct['id']] = self.probe_usage(
-                acct,
-                app_data_dir=app_data_dir,
-                force=False,
-                timeout=min(LAUNCH_PROBE_TIMEOUT, remaining_budget),
-            )
-
-        with self.db() as db:
-            cooldowns = {r[0]: (r[1], r[2]) for r in db.execute('SELECT id, until, reason FROM accounts')}
-
         # Tiers:
-        # 3 = verified healthy (>= MIN_REMAINING)
-        # 2 = verified low-but-nonzero (> 0)
-        # 1 = unknown / transient probe failure (not unusable, not cooling down)
+        # 4 = verified healthy (both 5h & weekly > MIN_REMAINING)
+        # 3 = verified boundary/low-but-nonzero (not exhausted, >= 0.01 or == MIN_REMAINING)
+        # 2 = unknown / transient probe error (never confirmed zero, usable token)
         scored: list[tuple[int, int, float, dict]] = []
         for acct in enabled:
             until, _reason = cooldowns.get(acct['id'], (0.0, ''))
-            info = quotas.get(acct['id']) or {}
-            if info.get('ok'):
-                five_h = info.get('five_hour')
-                wk = info.get('weekly')
+            if until > now:
+                continue
+            info = self.get_quota(acct['id']) or {}
+            if info.get('last_error') in UNUSABLE_ERRORS:
+                continue
+            try:
+                if ensure_profile_token(acct, app_data_dir, self.root) is None:
+                    continue
+            except (OSError, ValueError):
+                continue
+
+            five_h = info.get('five_hour')
+            wk = info.get('weekly')
+            if info.get('last_ok_at') and not info.get('last_error'):
                 if (five_h is not None and five_h <= 0.0) or (wk is not None and wk <= 0.0):
                     continue
-                if until > now:
-                    continue
-                min_frac = min(
-                    five_h if five_h is not None else 1.0,
-                    wk if wk is not None else 1.0,
-                )
-                tier = 3 if min_frac >= MIN_REMAINING else 2
+                if self.is_healthy_replacement(acct, info, until, now, app_data_dir):
+                    tier = 4
+                    score = min(five_h, wk)
+                else:
+                    tier = 3
+                    vals = [v for v in (five_h, wk) if v is not None]
+                    score = min(vals) if vals else 0.0
                 is_active = 1 if acct['id'] == active_id else 0
-                scored.append((tier, is_active, five_h if five_h is not None else 1.0, acct))
+                scored.append((tier, is_active, score, acct))
             else:
-                if info.get('error') in UNUSABLE_ERRORS or until > now:
-                    continue
-                try:
-                    if ensure_profile_token(acct, app_data_dir, self.root) is None:
-                        continue
-                except (OSError, ValueError):
-                    continue
+                # Unknown / transient probe error ranks below verified accounts.
+                # If last known reading showed < MIN_REMAINING, keep it below healthy ones too.
                 is_active = 1 if acct['id'] == active_id else 0
-                scored.append((1, is_active, 0.0, acct))
+                scored.append((2, is_active, 0.0, acct))
 
         if not scored:
             return None
 
         scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
         chosen = scored[0][3]
-        if chosen['id'] != active_id:
-            self.set_active(chosen)
-            self.record_event(chosen['id'], 'acp:select', 'switched-account')
-        else:
-            self.record_event(chosen['id'], 'acp:select', 'active-account')
+        if expected_active is None or active_id == expected_active:
+            if chosen['id'] != active_id:
+                self.set_active(chosen)
+                self.record_event(chosen['id'], 'acp:select', 'switched-account')
+            else:
+                self.record_event(chosen['id'], 'acp:select', 'active-account')
         return chosen
+
+
+def _rpc_id_key(msg_id) -> tuple[str, str | int] | None:
+    if isinstance(msg_id, bool) or not isinstance(msg_id, (str, int)):
+        return None
+    return (type(msg_id).__name__, msg_id)
+
+
+def _write_nonblocking(fd: int, buf: bytearray) -> int:
+    if not buf:
+        return 0
+    written = os.write(fd, buf)
+    if written > 0:
+        del buf[:written]
+    return written
+
+
+class AcpSupervisor:
+    """Thin binary stdio forwarder that retires cleanly only at verified idle turn boundaries."""
+
+    def __init__(
+        self,
+        root: Path,
+        agy_bin: Path,
+        args: list[str],
+        account: dict,
+        profile: Path,
+        t3_dir: Path | None,
+        app_data_dir: str,
+        auto_retire: bool = AUTO_RETIRE_DEFAULT,
+        settle_quiet: float = SETTLE_QUIET_SECONDS,
+    ):
+        self.root = root
+        self.agy_bin = agy_bin
+        self.args = args
+        self.account = account
+        self.profile = profile
+        self.t3_dir = t3_dir
+        self.app_data_dir = app_data_dir
+        self.auto_retire = auto_retire
+        self.settle_quiet = settle_quiet
+
+        self.activity_gen = 0
+        self.last_activity = time.monotonic()
+        self.ambiguous = False
+        self.client_requests: dict[tuple[str, str | int], str] = {}
+        self.agent_requests: dict[tuple[str, str | int], str] = {}
+        self.active_tools: set[tuple[str, str]] = set()
+        self.pending_post_turn_check = False
+        self.expedite_probe = False
+        self.last_probe_at = time.monotonic()
+
+        self.probe_lock = threading.Lock()
+        self.probe_running = False
+        self.retirement_plan: tuple[int, str, dict] | None = None  # (gen, replacement_id, replacement_account)
+
+        self.stdin_eof = False
+        self.stdout_eof = False
+        self.stderr_eof = False
+        self.stdin_line_buf = bytearray()
+        self.stdout_line_buf = bytearray()
+        self.to_child_buf = bytearray()
+        self.to_t3_buf = bytearray()
+        self.to_err_buf = bytearray()
+
+        self.signal_received: int | None = None
+        self.retired = False
+
+    def _inspect_t3_line(self, raw_line: bytes) -> None:
+        line = raw_line.strip()
+        if not line:
+            return
+        try:
+            msg = json.loads(line.decode('utf-8'))
+        except (UnicodeError, ValueError):
+            self.ambiguous = True
+            return
+        if not isinstance(msg, dict):
+            self.ambiguous = True
+            return
+
+        key = _rpc_id_key(msg.get('id'))
+        method = msg.get('method')
+        if isinstance(method, str) and key is not None:
+            self.client_requests[key] = method
+            # New request cancels any stale retirement plan.
+            self.retirement_plan = None
+        elif key is not None and ('result' in msg or 'error' in msg):
+            self.agent_requests.pop(key, None)
+
+    def _inspect_agy_line(self, raw_line: bytes) -> None:
+        line = raw_line.strip()
+        if not line:
+            return
+        try:
+            msg = json.loads(line.decode('utf-8'))
+        except (UnicodeError, ValueError):
+            self.ambiguous = True
+            return
+        if not isinstance(msg, dict):
+            self.ambiguous = True
+            return
+
+        key = _rpc_id_key(msg.get('id'))
+        method = msg.get('method')
+        if isinstance(method, str) and key is not None:
+            self.agent_requests[key] = method
+            return
+        if key is not None and ('result' in msg or 'error' in msg):
+            req_method = self.client_requests.pop(key, None)
+            if req_method == 'session/prompt':
+                self.pending_post_turn_check = True
+                result = msg.get('result')
+                if isinstance(result, dict) and result.get('stopReason') == 'refusal':
+                    self.expedite_probe = True
+                if 'error' in msg:
+                    self.expedite_probe = True
+            return
+
+        if method == 'session/update':
+            params = msg.get('params')
+            if not isinstance(params, dict):
+                return
+            sid = str(params.get('sessionId') or '')
+            upd = params.get('update')
+            if not isinstance(upd, dict):
+                return
+            kind = upd.get('sessionUpdate')
+            if kind in ('tool_call', 'tool_call_update'):
+                tc_id = upd.get('toolCallId')
+                if isinstance(tc_id, str) and tc_id:
+                    status = str(upd.get('status') or '')
+                    if status in ('completed', 'failed', 'cancelled'):
+                        self.active_tools.discard((sid, tc_id))
+                    else:
+                        self.active_tools.add((sid, tc_id))
+            elif kind == 'agent_message_chunk':
+                content = upd.get('content')
+                if isinstance(content, dict):
+                    txt = content.get('text')
+                    if isinstance(txt, str) and QUOTA_TEXT_HINT_RE.search(txt):
+                        self.expedite_probe = True
+
+    def _consume_lines(self, buf: bytearray, inspector) -> None:
+        while True:
+            nl = buf.find(b'\n')
+            if nl < 0:
+                break
+            line = bytes(buf[:nl + 1])
+            del buf[:nl + 1]
+            inspector(line)
+
+    def _is_idle_clean(self) -> bool:
+        return (
+            not self.ambiguous
+            and not self.client_requests
+            and not self.agent_requests
+            and not self.active_tools
+            and not self.stdin_line_buf
+            and not self.stdout_line_buf
+            and not self.to_child_buf
+            and not self.to_t3_buf
+        )
+
+    def _start_background_probe(self, gen: int, force_current: bool) -> None:
+        with self.probe_lock:
+            if self.probe_running:
+                return
+            self.probe_running = True
+        self.last_probe_at = time.monotonic()
+
+        def worker():
+            try:
+                state = PoolState(self.root, self.agy_bin)
+                cur_acct = next((a for a in state.accounts if a['id'] == self.account['id']), self.account)
+                deadline = time.monotonic() + LAUNCH_TOTAL_BUDGET
+                cur_info = state.probe_usage(
+                    cur_acct,
+                    app_data_dir=self.app_data_dir,
+                    force=force_current,
+                    deadline=deadline,
+                    timeout=LAUNCH_PROBE_TIMEOUT,
+                )
+                now = time.time()
+                if not state.is_account_below_reserve(cur_info, now):
+                    return
+
+                # Current account is below reserve (< 10%); probe other enabled accounts in parallel.
+                others = [a for a in state.accounts if a.get('enabled', True) and a['id'] != self.account['id']]
+                if not others:
+                    return
+                left = max(2.0, deadline - time.monotonic())
+                results = state.probe_accounts_parallel(others, app_data_dir=self.app_data_dir, force=False, total_budget=left)
+                now = time.time()
+                with state.db() as db:
+                    cooldowns = {r[0]: r[1] for r in db.execute('SELECT id, until FROM accounts')}
+
+                candidates: list[tuple[float, dict]] = []
+                for cand in others:
+                    info = results.get(cand['id']) or state.get_quota(cand['id'])
+                    if state.is_healthy_replacement(cand, info, cooldowns.get(cand['id'], 0.0), now, self.app_data_dir):
+                        candidates.append((min(info['five_hour'], info['weekly']), cand))
+                if not candidates:
+                    return
+                candidates.sort(key=lambda item: item[0], reverse=True)
+                best = candidates[0][1]
+                with self.probe_lock:
+                    self.retirement_plan = (gen, best['id'], best)
+            except Exception:
+                pass
+            finally:
+                with self.probe_lock:
+                    self.probe_running = False
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+
+    def _try_commit_retirement(self, stdin_fd: int, child: subprocess.Popen) -> bool:
+        if not self.auto_retire or not self._is_idle_clean():
+            return False
+        if time.monotonic() - self.last_activity < self.settle_quiet:
+            return False
+        with self.probe_lock:
+            plan = self.retirement_plan
+        if plan is None or plan[0] != self.activity_gen:
+            return False
+
+        # Last-instant check: if T3 already wrote bytes onto stdin, abort retirement immediately!
+        if not self.stdin_eof:
+            try:
+                chunk = os.read(stdin_fd, 65536)
+                if chunk:
+                    self.activity_gen += 1
+                    self.last_activity = time.monotonic()
+                    self.retirement_plan = None
+                    self.to_child_buf.extend(chunk)
+                    self.stdin_line_buf.extend(chunk)
+                    self._consume_lines(self.stdin_line_buf, self._inspect_t3_line)
+                    return False
+                self.stdin_eof = True
+            except BlockingIOError:
+                pass
+            except OSError:
+                self.stdin_eof = True
+
+        # Re-verify replacement under short global lock before committing switch.
+        replacement = plan[2]
+        try:
+            with file_lock(self.root / 'pool.lock', deadline=time.monotonic() + 2.0):
+                state = PoolState(self.root, self.agy_bin)
+                fresh = next((a for a in state.accounts if a['id'] == replacement['id']), None)
+                if fresh is None or not fresh.get('enabled', True):
+                    self.retirement_plan = None
+                    return False
+                with state.db() as db:
+                    row = db.execute('SELECT until FROM accounts WHERE id = ?', (fresh['id'],)).fetchone()
+                    cooldown_until = row[0] if row else 0.0
+                info = state.get_quota(fresh['id'])
+                if not state.is_healthy_replacement(fresh, info, cooldown_until, time.time(), self.app_data_dir):
+                    self.retirement_plan = None
+                    return False
+                # Only switch active preference if nobody else explicitly changed it away since probe,
+                # or if active is still our account.
+                cur_active = state.active_id()
+                if cur_active in (None, self.account['id']):
+                    state.set_active(fresh)
+                    state.record_event(fresh['id'], 'acp:retire', 'switched-account')
+                    if self.t3_dir is not None:
+                        new_prof = profile_dir_for(fresh['id'], self.root)
+                        ensure_profile_token(fresh, self.app_data_dir, self.root)
+                        sync_t3_display_token(new_prof, self.t3_dir, self.app_data_dir)
+                else:
+                    state.record_event(cur_active, 'acp:retire', 'kept-newer-active')
+        except TimeoutError:
+            return False
+
+        self.retired = True
+        try:
+            if child.stdin:
+                child.stdin.close()
+        except OSError:
+            pass
+        _terminate_proc_group(child, grace=1.5)
+        return True
+
+    def run(self) -> int:
+        env = dict(os.environ, GEMINI_HOME=str(self.profile))
+        env.pop('AGY_POOL_MODE', None)
+        child = subprocess.Popen(
+            [str(self.agy_bin), *self.args],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            preexec_fn=_make_preexec(new_session=True),
+        )
+        assert child.stdin and child.stdout and child.stderr
+
+        stdin_fd = sys.stdin.fileno()
+        stdout_fd = sys.stdout.fileno()
+        stderr_fd = sys.stderr.fileno()
+        c_in_fd = child.stdin.fileno()
+        c_out_fd = child.stdout.fileno()
+        c_err_fd = child.stderr.fileno()
+
+        for fd in (stdin_fd, stdout_fd, stderr_fd, c_in_fd, c_out_fd, c_err_fd):
+            try:
+                os.set_blocking(fd, False)
+            except OSError:
+                pass
+
+        def on_sig(signum, _frame):
+            self.signal_received = signum
+            try:
+                os.killpg(os.getpgid(child.pid), signum)
+            except OSError:
+                pass
+
+        prev_term = signal.signal(signal.SIGTERM, on_sig)
+        prev_int = signal.signal(signal.SIGINT, on_sig)
+
+        HIGH_WATER = 4 * 1024 * 1024
+        sel = selectors.DefaultSelector()
+        try:
+            while True:
+                # Clear stale keys by re-registering active descriptors cleanly.
+                for key in list(sel.get_map().values()):
+                    sel.unregister(key.fileobj)
+
+                if not self.stdin_eof and len(self.to_child_buf) < HIGH_WATER:
+                    sel.register(stdin_fd, selectors.EVENT_READ, 'stdin')
+                if not self.stdout_eof and len(self.to_t3_buf) < HIGH_WATER:
+                    sel.register(c_out_fd, selectors.EVENT_READ, 'c_out')
+                if not self.stderr_eof and len(self.to_err_buf) < HIGH_WATER:
+                    sel.register(c_err_fd, selectors.EVENT_READ, 'c_err')
+                if self.to_child_buf and child.poll() is None:
+                    sel.register(c_in_fd, selectors.EVENT_WRITE, 'c_in')
+                if self.to_t3_buf:
+                    sel.register(stdout_fd, selectors.EVENT_WRITE, 'stdout')
+                if self.to_err_buf:
+                    sel.register(stderr_fd, selectors.EVENT_WRITE, 'stderr')
+
+                if self.auto_retire and self.pending_post_turn_check and self._is_idle_clean():
+                    now_m = time.monotonic()
+                    if self.expedite_probe or (now_m - self.last_probe_at >= RETIRE_PROBE_DEBOUNCE):
+                        self.pending_post_turn_check = False
+                        self.expedite_probe = False
+                        self._start_background_probe(self.activity_gen, force_current=True)
+                    else:
+                        self.pending_post_turn_check = False
+
+                if self._try_commit_retirement(stdin_fd, child):
+                    return 0
+
+                if self.stdout_eof and self.stderr_eof and not self.to_t3_buf and not self.to_err_buf:
+                    break
+                if child.poll() is not None and self.stdout_eof and self.stderr_eof and not self.to_t3_buf and not self.to_err_buf:
+                    break
+
+                events = sel.select(timeout=0.2)
+                for key, _mask in events:
+                    tag = key.data
+                    if tag == 'stdin':
+                        try:
+                            data = os.read(stdin_fd, 65536)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            data = b''
+                        if not data:
+                            self.stdin_eof = True
+                            if not self.to_child_buf:
+                                try:
+                                    child.stdin.close()
+                                except OSError:
+                                    pass
+                        else:
+                            self.activity_gen += 1
+                            self.last_activity = time.monotonic()
+                            self.retirement_plan = None
+                            self.to_child_buf.extend(data)
+                            self.stdin_line_buf.extend(data)
+                            self._consume_lines(self.stdin_line_buf, self._inspect_t3_line)
+                    elif tag == 'c_out':
+                        try:
+                            data = os.read(c_out_fd, 65536)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            data = b''
+                        if not data:
+                            self.stdout_eof = True
+                        else:
+                            self.activity_gen += 1
+                            self.last_activity = time.monotonic()
+                            self.to_t3_buf.extend(data)
+                            self.stdout_line_buf.extend(data)
+                            self._consume_lines(self.stdout_line_buf, self._inspect_agy_line)
+                    elif tag == 'c_err':
+                        try:
+                            data = os.read(c_err_fd, 65536)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            data = b''
+                        if not data:
+                            self.stderr_eof = True
+                        else:
+                            self.to_err_buf.extend(data)
+                    elif tag == 'c_in':
+                        try:
+                            _write_nonblocking(c_in_fd, self.to_child_buf)
+                            if self.stdin_eof and not self.to_child_buf:
+                                child.stdin.close()
+                        except BlockingIOError:
+                            pass
+                        except OSError:
+                            self.to_child_buf.clear()
+                    elif tag == 'stdout':
+                        try:
+                            _write_nonblocking(stdout_fd, self.to_t3_buf)
+                        except BlockingIOError:
+                            pass
+                        except OSError:
+                            self.to_t3_buf.clear()
+                    elif tag == 'stderr':
+                        try:
+                            _write_nonblocking(stderr_fd, self.to_err_buf)
+                        except BlockingIOError:
+                            pass
+                        except OSError:
+                            self.to_err_buf.clear()
+
+            rc = child.wait(timeout=5)
+            return rc if rc is not None else 0
+        finally:
+            sel.close()
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+            if child.poll() is None:
+                _terminate_proc_group(child, grace=1.0)
 
 
 def is_routable_acp(args: list[str]) -> bool:
@@ -675,29 +1363,17 @@ def run_acp(args: list[str], root: Path = ROOT, agy_bin: Path | None = None) -> 
     t3_dir, app_data_dir = parse_acp_dir_args(args)
     resolved_agy = resolve_agy_bin(agy_bin)
 
-    # Probe stale accounts outside the short global selection lock; per-account locks coalesce concurrent probes.
     state = PoolState(root, resolved_agy)
     if not state.accounts:
         raise SystemExit('No accounts enrolled. Run `agy-pool add`.')
 
     enabled = [a for a in state.accounts if a.get('enabled', True)]
-    active_id = state.active_id()
-    ordered = sorted(enabled, key=lambda a: a['id'] != active_id)
-    deadline = time.monotonic() + LAUNCH_TOTAL_BUDGET
-    for acct in ordered:
-        remaining = deadline - time.monotonic()
-        if remaining <= 1.0:
-            break
-        state.probe_usage(
-            acct,
-            app_data_dir=app_data_dir,
-            force=False,
-            timeout=min(LAUNCH_PROBE_TIMEOUT, remaining),
-        )
+    expected_active = state.active_id()
+    state.probe_accounts_parallel(enabled, app_data_dir=app_data_dir, force=False)
 
-    with file_lock(root / 'pool.lock'):
+    with file_lock(root / 'pool.lock', deadline=time.monotonic() + 5.0):
         state = PoolState(root, resolved_agy)
-        account = state.select_account(app_data_dir=app_data_dir, refresh_usage=False)
+        account = state.select_account(app_data_dir=app_data_dir, refresh_usage=False, expected_active=expected_active)
         if account is None:
             raise SystemExit('All enrolled Antigravity accounts are currently exhausted, cooling down, or missing tokens. Run `agy-pool status`.')
 
@@ -711,9 +1387,23 @@ def run_acp(args: list[str], root: Path = ROOT, agy_bin: Path | None = None) -> 
             sync_t3_display_token(profile, t3_dir, app_data_dir)
 
     rewritten = replace_gemini_dir_arg(args, profile)
-    os.environ['GEMINI_HOME'] = str(profile)
-    os.execv(str(resolved_agy), [str(resolved_agy), *rewritten])
-    return 0
+    if not AUTO_RETIRE_DEFAULT:
+        os.environ['GEMINI_HOME'] = str(profile)
+        os.environ.pop('AGY_POOL_MODE', None)
+        os.execv(str(resolved_agy), [str(resolved_agy), *rewritten])
+        return 0
+
+    supervisor = AcpSupervisor(
+        root=root,
+        agy_bin=resolved_agy,
+        args=rewritten,
+        account=account,
+        profile=profile,
+        t3_dir=t3_dir,
+        app_data_dir=app_data_dir,
+        auto_retire=True,
+    )
+    return supervisor.run()
 
 
 def format_pct(fraction: float | None) -> str:
@@ -723,6 +1413,10 @@ def format_pct(fraction: float | None) -> str:
 
 
 def cmd_status(state: PoolState, refresh: bool = True) -> None:
+    if refresh:
+        enabled = [a for a in state.accounts if a.get('enabled', True)]
+        state.probe_accounts_parallel(enabled, force=True, total_budget=CLI_PROBE_TIMEOUT, per_probe_timeout=CLI_PROBE_TIMEOUT)
+
     now = time.time()
     with state.db() as db:
         cooldowns = {r[0]: (r[1], r[2]) for r in db.execute('SELECT id, until, reason FROM accounts')}
@@ -736,24 +1430,24 @@ def cmd_status(state: PoolState, refresh: bool = True) -> None:
             print(f'Account {index} — {email}{marker}: excluded ({reason})')
             continue
 
-        info = state.probe_usage(account, force=refresh) if refresh else (state.get_quota(account['id']) or {})
-        with state.db() as db:
-            row = db.execute('SELECT until, reason FROM accounts WHERE id = ?', (account['id'],)).fetchone()
-        until, reason = row if row else cooldowns.get(account['id'], (0.0, ''))
-        if info.get('ok'):
-            q5 = format_pct(info.get('five_hour'))
-            qw = format_pct(info.get('weekly'))
-            if until > now:
-                wait_s = max(1, int(until - now))
-                print(f'Account {index} — {email}{marker}: cooldown ({reason}, retry in {wait_s}s) [5h: {q5}, weekly: {qw}]')
-            else:
-                print(f'Account {index} — {email}{marker}: eligible [5h: {q5}, weekly: {qw}]')
-        elif until > now:
+        info = state.get_quota(account['id']) or {}
+        until, reason = cooldowns.get(account['id'], (0.0, ''))
+        has_ok = bool(info.get('last_ok_at'))
+        err = info.get('last_error', '')
+        q5 = format_pct(info.get('five_hour'))
+        qw = format_pct(info.get('weekly'))
+
+        if until > now:
             wait_s = max(1, int(until - now))
-            print(f'Account {index} — {email}{marker}: {reason}; retry in {wait_s}s')
+            suffix = f' [5h: {q5}, weekly: {qw}]' if has_ok else ''
+            print(f'Account {index} — {email}{marker}: cooldown ({reason}, retry in {wait_s}s){suffix}')
+        elif has_ok and not err:
+            below = ' (below reserve)' if state.is_account_below_reserve(info, now) else ''
+            print(f'Account {index} — {email}{marker}: eligible{below} [5h: {q5}, weekly: {qw}]')
+        elif has_ok and err:
+            print(f'Account {index} — {email}{marker}: last good [5h: {q5}, weekly: {qw}] (latest probe: {err})')
         else:
-            err = info.get('error') or 'not checked'
-            print(f'Account {index} — {email}{marker}: ready (quota probe: {err})')
+            print(f'Account {index} — {email}{marker}: ready (quota probe: {err or "not checked"})')
 
 
 def cmd_add(root: Path = ROOT, agy_bin: Path | None = None) -> int:
@@ -797,7 +1491,7 @@ def cmd_add(root: Path = ROOT, agy_bin: Path | None = None) -> int:
 
         usage_info, updated_token = run_isolated_usage_probe(oauth_payload, resolved_agy, CLI_PROBE_TIMEOUT)
         if not usage_info.get('ok'):
-            raise SystemExit(f"Native `agy usage` verification failed: {usage_info.get('error', 'unknown')}")
+            raise SystemExit(f"Native `agy usage` verification failed: {usage_info.get('last_error', 'unknown')}")
         if isinstance(updated_token, dict):
             email = updated_token.get('id_token_email') or email
             oauth_payload = updated_token
@@ -842,7 +1536,7 @@ def cmd_add(root: Path = ROOT, agy_bin: Path | None = None) -> int:
 
             state = PoolState(root, resolved_agy)
             state.invalidate_account_state(target_id)
-            state.save_quota(target_id, usage_info)
+            state.save_quota_result(target_id, usage_info)
         print(f'Enrolled {email or target_id}. New Antigravity sessions can use it automatically.')
         return 0
     finally:
@@ -880,16 +1574,18 @@ def main() -> int:
         if args in (['status'], ['status', '--cached'], ['check'], ['refresh']):
             state = PoolState(ROOT)
             if args == ['check']:
+                enabled = [a for a in state.accounts if a.get('enabled', True)]
+                state.probe_accounts_parallel(enabled, force=True, total_budget=CLI_PROBE_TIMEOUT, per_probe_timeout=CLI_PROBE_TIMEOUT)
                 for index, account in enumerate(state.accounts, 1):
                     email = account.get('email', account['id'])
                     if not account.get('enabled', True):
                         print(f'Account {index} — {email}: excluded')
                         continue
-                    info = state.probe_usage(account, force=True)
-                    if info['ok']:
+                    info = state.get_quota(account['id']) or {}
+                    if not info.get('last_error') and info.get('last_ok_at'):
                         print(f"Account {index} — {email}: verified via agy usage [5h: {format_pct(info.get('five_hour'))}, weekly: {format_pct(info.get('weekly'))}]")
                     else:
-                        print(f"Account {index} — {email}: check failed ({info.get('error')})")
+                        print(f"Account {index} — {email}: check failed ({info.get('last_error') or 'unknown'})")
                 return 0
             cmd_status(state, refresh=(args != ['status', '--cached']))
             return 0
@@ -900,6 +1596,7 @@ def main() -> int:
         return run_acp(args, ROOT)
 
     resolved_agy = resolve_agy_bin()
+    os.environ.pop('AGY_POOL_MODE', None)
     os.execv(str(resolved_agy), [str(resolved_agy), *args])
     return 0
 
