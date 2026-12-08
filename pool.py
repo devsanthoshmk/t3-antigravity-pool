@@ -34,19 +34,30 @@ ROOT = Path(os.environ.get('AGY_POOL_ROOT') or Path(__file__).resolve().parent)
 SHARED_SUBDIRS = ('brain', 'conversations', 'mcp', 'builtin')
 SHARED_ROOT_ITEMS = ('GEMINI.md', 'AGENTS.md', 'config')
 
-USAGE_CACHE_TTL = max(1, int(os.environ.get('AGY_POOL_USAGE_TTL', '120')))
+USAGE_CACHE_TTL = max(1, int(os.environ.get('AGY_POOL_USAGE_TTL', '300')))
 FAILURE_CACHE_TTL = max(1, int(os.environ.get('AGY_POOL_FAILURE_TTL', '30')))
+ROUTING_CACHE_MAX_AGE = max(USAGE_CACHE_TTL, int(os.environ.get('AGY_POOL_ROUTING_CACHE_MAX_AGE', '1800')))
+ACTIVE_TRANSIENT_GRACE_AGE = max(60, int(os.environ.get('AGY_POOL_ACTIVE_GRACE_AGE', '900')))
+ACTIVE_TRANSIENT_GRACE_ERRORS = max(0, int(os.environ.get('AGY_POOL_ACTIVE_GRACE_ERRORS', '1')))
 LAUNCH_PROBE_TIMEOUT = max(1.0, float(os.environ.get('AGY_POOL_LAUNCH_PROBE_TIMEOUT', '8')))
 LAUNCH_TOTAL_BUDGET = max(2.0, float(os.environ.get('AGY_POOL_LAUNCH_BUDGET', '12')))
 CLI_PROBE_TIMEOUT = max(1.0, float(os.environ.get('AGY_POOL_CLI_PROBE_TIMEOUT', '30')))
-RETIRE_PROBE_DEBOUNCE = max(0.0, float(os.environ.get('AGY_POOL_RETIRE_DEBOUNCE', '30')))
+RETIRE_PROBE_DEBOUNCE = max(0.0, float(os.environ.get('AGY_POOL_RETIRE_DEBOUNCE', '120')))
+EXPEDITED_PROBE_MIN_INTERVAL = max(0.0, float(os.environ.get('AGY_POOL_EXPEDITED_MIN_INTERVAL', '20')))
+VERIFICATION_COOLDOWN_SECONDS = max(60, int(os.environ.get('AGY_POOL_VERIFICATION_COOLDOWN', '3600')))
 SETTLE_QUIET_SECONDS = max(0.05, float(os.environ.get('AGY_POOL_SETTLE_SECONDS', '1.5')))
 AUTO_RETIRE_DEFAULT = os.environ.get('AGY_POOL_AUTO_RETIRE', '1') != '0'
 BLOCKING_LAUNCH_PROBE = os.environ.get('AGY_POOL_BLOCKING_LAUNCH_PROBE', '0') == '1'
 
 SAFE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+CONV_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
 UNUSABLE_ERRORS = {'missing-token', 'invalid-token', 'invalid-app-data-dir'}
 QUOTA_TEXT_HINT_RE = re.compile(r'(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|\b429\b|quota|rate.?limit)', re.IGNORECASE)
+TOS_DISABLED_RE = re.compile(
+    r'(?:this service has been disabled in this account.*?(?:terms of service|antigravity\.google/appeal)'
+    r'|(?:permission_denied|\b403\b).*?this service has been disabled in this account)',
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def parse_min_remaining(raw: str | None = None) -> float:
@@ -324,6 +335,195 @@ def sync_t3_display_token(profile: Path, t3_dir: Path, app_data_dir: str) -> Non
         sys.stderr.write(f'agy-pool warning: could not sync T3 display token ({type(exc).__name__})\n')
 
 
+def clear_t3_display_token(t3_dir: Path, app_data_dir: str) -> None:
+    safe_app_dir = validate_single_component(app_data_dir, 'app-data-dir')
+    dst = t3_dir.resolve() / safe_app_dir / 'antigravity-oauth-token'
+    try:
+        if dst.exists() and not dst.is_symlink():
+            dst.unlink()
+    except OSError:
+        pass
+
+
+def collect_t3_bindings(accounts: list[dict], root: Path) -> list[tuple[Path, str]]:
+    seen: set[tuple[str, str]] = set()
+    bindings: list[tuple[Path, str]] = []
+    for acct in accounts:
+        acct_id = acct.get('id')
+        if not acct_id:
+            continue
+        try:
+            bp = profile_dir_for(acct_id, root) / 't3-binding.json'
+        except ValueError:
+            continue
+        if not bp.exists() or bp.is_symlink():
+            continue
+        try:
+            info = json.loads(bp.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        t3_raw = info.get('t3_dir')
+        app_raw = info.get('app_data_dir')
+        if not isinstance(t3_raw, str) or not isinstance(app_raw, str):
+            continue
+        try:
+            safe_app = validate_single_component(app_raw, 'app-data-dir')
+        except (SystemExit, ValueError):
+            continue
+        key = (t3_raw, safe_app)
+        if key not in seen:
+            seen.add(key)
+            bindings.append((Path(t3_raw), safe_app))
+    return bindings
+
+
+def sync_all_t3_display_tokens(accounts: list[dict], active_account: dict | None, root: Path, fallback_t3: tuple[Path, str] | None = None) -> None:
+    bindings = collect_t3_bindings(accounts, root)
+    if fallback_t3 is not None:
+        t3_fb, app_fb = fallback_t3
+        if all((str(b[0]), b[1]) != (str(t3_fb), app_fb) for b in bindings):
+            bindings.append((t3_fb, app_fb))
+    for t3_dir, app_data_dir in bindings:
+        if t3_dir.is_symlink() or not t3_dir.exists():
+            continue
+        if active_account is None:
+            clear_t3_display_token(t3_dir, app_data_dir)
+        else:
+            ensure_profile_token(active_account, app_data_dir, root)
+            sync_t3_display_token(profile_dir_for(active_account['id'], root), t3_dir, app_data_dir)
+
+
+def _is_transient_probe_error(err: str) -> bool:
+    if not err or err in UNUSABLE_ERRORS:
+        return False
+    return not err.startswith('upstream-')
+
+
+def classify_provider_restriction(text: str) -> str | None:
+    if not text:
+        return None
+    if TOS_DISABLED_RE.search(text):
+        return 'upstream-tos-disabled'
+    low = text.casefold()
+    if 'validation_required' in low and (
+        'cloudcode-pa.googleapis.com' in low
+        or 'verify your account' in low
+        or 'accounts.google.com/signin/continue' in low
+    ):
+        return 'verification-required'
+    return None
+
+
+def _extract_rpc_error_text(err_obj) -> str:
+    if isinstance(err_obj, str):
+        return err_obj
+    if not isinstance(err_obj, dict):
+        return ''
+    parts: list[str] = []
+    for k in ('message', 'code', 'details', 'data'):
+        val = err_obj.get(k)
+        if isinstance(val, str):
+            parts.append(val)
+        elif val is not None:
+            try:
+                parts.append(json.dumps(val))
+            except (TypeError, ValueError):
+                pass
+    try:
+        parts.append(json.dumps(err_obj))
+    except (TypeError, ValueError):
+        pass
+    return '\n'.join(parts)
+
+
+def find_conversation_db(profile: Path, app_data_dir: str, session_id: str) -> Path | None:
+    if not session_id or not CONV_ID_RE.fullmatch(session_id) or session_id in ('.', '..'):
+        return None
+    safe_app_dir = validate_single_component(app_data_dir, 'app-data-dir')
+    db_path = profile / safe_app_dir / 'conversations' / f'{session_id}.db'
+    try:
+        if not db_path.exists() or db_path.is_symlink():
+            return None
+    except OSError:
+        return None
+    return db_path
+
+
+def _decode_db_cell(val) -> str:
+    if isinstance(val, bytes):
+        return val.decode('utf-8', errors='replace')
+    if isinstance(val, str):
+        return val
+    return ''
+
+
+def read_conv_db_baseline(db_path: Path | None) -> tuple[int, int]:
+    if db_path is None or not db_path.exists() or db_path.is_symlink():
+        return (0, 0)
+    try:
+        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=0.5)
+    except sqlite3.Error:
+        return (0, 0)
+    try:
+        s_max = 0
+        m_max = 0
+        try:
+            row = conn.execute('SELECT COALESCE(MAX(idx), 0) FROM steps').fetchone()
+            s_max = int(row[0] or 0) if row else 0
+        except sqlite3.Error:
+            pass
+        try:
+            row = conn.execute('SELECT COALESCE(MAX(idx), 0) FROM gen_metadata').fetchone()
+            m_max = int(row[0] or 0) if row else 0
+        except sqlite3.Error:
+            pass
+        return (s_max, m_max)
+    finally:
+        conn.close()
+
+
+def inspect_conv_db_restriction(db_path: Path | None, baseline: tuple[int, int]) -> tuple[str | None, bool]:
+    """Inspect only provider error rows (steps.step_type=17 / error_details) and gen_metadata above baseline."""
+    if db_path is None or not db_path.exists() or db_path.is_symlink():
+        return (None, False)
+    step_base, meta_base = baseline
+    saw_new = False
+    try:
+        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=0.5)
+    except sqlite3.Error:
+        return (None, False)
+    try:
+        try:
+            step_rows = conn.execute(
+                'SELECT error_details, payload FROM steps WHERE idx > ? AND (step_type = 17 OR error_details IS NOT NULL) ORDER BY idx DESC',
+                (step_base,),
+            ).fetchall()
+            if step_rows:
+                saw_new = True
+            for err_det, payload in step_rows:
+                combined = '\n'.join(filter(None, (_decode_db_cell(err_det), _decode_db_cell(payload))))
+                kind = classify_provider_restriction(combined)
+                if kind:
+                    return (kind, True)
+        except sqlite3.Error:
+            pass
+
+        try:
+            meta_rows = conn.execute('SELECT * FROM gen_metadata WHERE idx > ? ORDER BY idx DESC', (meta_base,)).fetchall()
+            if meta_rows:
+                saw_new = True
+            for row in meta_rows:
+                combined = '\n'.join(filter(None, (_decode_db_cell(cell) for cell in row)))
+                kind = classify_provider_restriction(combined)
+                if kind:
+                    return (kind, True)
+        except sqlite3.Error:
+            pass
+    finally:
+        conn.close()
+    return (None, saw_new)
+
+
 def _valid_fraction(value) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         f = float(value)
@@ -534,7 +734,8 @@ class PoolState:
                 reset_5h REAL DEFAULT 0,
                 reset_weekly REAL DEFAULT 0,
                 groups_json TEXT DEFAULT '[]',
-                last_error TEXT DEFAULT ''
+                last_error TEXT DEFAULT '',
+                consecutive_errors INTEGER DEFAULT 0
             )''')
             # Idempotent migration from legacy quota_cache columns (checked_at, ok, error).
             cols = {row[1] for row in db.execute('PRAGMA table_info(quota_cache)').fetchall()}
@@ -543,6 +744,7 @@ class PoolState:
                 'last_attempt_at': 'REAL DEFAULT 0',
                 'groups_json': "TEXT DEFAULT '[]'",
                 'last_error': "TEXT DEFAULT ''",
+                'consecutive_errors': 'INTEGER DEFAULT 0',
             }
             for col, ddl in migrations.items():
                 if col not in cols:
@@ -570,6 +772,38 @@ class PoolState:
         with self.db() as db:
             db.execute("INSERT OR REPLACE INTO preferences VALUES ('active', ?)", (account['id'],))
 
+    def selection_revision(self) -> int:
+        with self.db() as db:
+            row = db.execute("SELECT value FROM preferences WHERE key='selection_revision'").fetchone()
+            if row and str(row[0]).isdigit():
+                return int(row[0])
+            return 0
+
+    def bump_selection_revision(self) -> int:
+        with self.db() as db:
+            row = db.execute("SELECT value FROM preferences WHERE key='selection_revision'").fetchone()
+            cur = int(row[0]) if (row and str(row[0]).isdigit()) else 0
+            nxt = cur + 1
+            db.execute("INSERT OR REPLACE INTO preferences VALUES ('selection_revision', ?)", (str(nxt),))
+            return nxt
+
+    def manual_pin_id(self) -> str | None:
+        with self.db() as db:
+            row = db.execute("SELECT value FROM preferences WHERE key='manual_pin'").fetchone()
+            return row[0] if row else None
+
+    def set_manual_pin(self, account_id: str) -> None:
+        with self.db() as db:
+            db.execute("INSERT OR REPLACE INTO preferences VALUES ('manual_pin', ?)", (account_id,))
+
+    def clear_manual_pin(self) -> None:
+        with self.db() as db:
+            db.execute("DELETE FROM preferences WHERE key = 'manual_pin'")
+
+    def reset_consecutive_errors(self, account_id: str) -> None:
+        with self.db() as db:
+            db.execute('UPDATE quota_cache SET consecutive_errors = 0 WHERE id = ?', (account_id,))
+
     def set_cooldown(self, account_id: str, until_ts: float, reason: str) -> None:
         with self.db() as db:
             db.execute('INSERT OR REPLACE INTO accounts VALUES (?, ?, ?)', (account_id, until_ts, reason))
@@ -591,7 +825,7 @@ class PoolState:
     def get_quota(self, account_id: str) -> dict | None:
         with self.db() as db:
             row = db.execute(
-                'SELECT last_ok_at, last_attempt_at, five_hour, weekly, reset_5h, reset_weekly, groups_json, last_error '
+                'SELECT last_ok_at, last_attempt_at, five_hour, weekly, reset_5h, reset_weekly, groups_json, last_error, consecutive_errors '
                 'FROM quota_cache WHERE id = ?',
                 (account_id,),
             ).fetchone()
@@ -606,6 +840,7 @@ class PoolState:
             'reset_weekly': row[5] or 0.0,
             'groups_json': row[6] or '[]',
             'last_error': row[7] or '',
+            'consecutive_errors': int(row[8] or 0),
             'ok': bool(row[0]) and not row[7],
         }
 
@@ -613,7 +848,7 @@ class PoolState:
         timeout = 5.0 if deadline is None else max(0.5, deadline - time.monotonic())
         with self.db(timeout=timeout) as db:
             existing = db.execute(
-                'SELECT last_ok_at, five_hour, weekly, reset_5h, reset_weekly, groups_json FROM quota_cache WHERE id = ?',
+                'SELECT last_ok_at, five_hour, weekly, reset_5h, reset_weekly, groups_json, consecutive_errors FROM quota_cache WHERE id = ?',
                 (account_id,),
             ).fetchone()
             if result.get('ok'):
@@ -623,8 +858,8 @@ class PoolState:
                 rw = result.get('reset_weekly', 0.0)
                 db.execute(
                     'INSERT OR REPLACE INTO quota_cache '
-                    '(id, last_ok_at, last_attempt_at, five_hour, weekly, reset_5h, reset_weekly, groups_json, last_error) '
-                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    '(id, last_ok_at, last_attempt_at, five_hour, weekly, reset_5h, reset_weekly, groups_json, last_error, consecutive_errors) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     (
                         account_id,
                         result['last_ok_at'],
@@ -635,6 +870,7 @@ class PoolState:
                         rw,
                         result.get('groups_json', '[]'),
                         '',
+                        0,
                     ),
                 )
                 if (five_h is not None and five_h <= 0.0) or (weekly is not None and weekly <= 0.0):
@@ -647,11 +883,12 @@ class PoolState:
                 else:
                     db.execute('DELETE FROM accounts WHERE id = ?', (account_id,))
             else:
-                # Preserve prior good reading and cooldown on transient probe failure.
+                # Preserve prior good reading, last_error history gets updated, consecutive_errors increments.
+                prev_errors = int(existing[6] or 0) if existing else 0
                 db.execute(
                     'INSERT OR REPLACE INTO quota_cache '
-                    '(id, last_ok_at, last_attempt_at, five_hour, weekly, reset_5h, reset_weekly, groups_json, last_error) '
-                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    '(id, last_ok_at, last_attempt_at, five_hour, weekly, reset_5h, reset_weekly, groups_json, last_error, consecutive_errors) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     (
                         account_id,
                         existing[0] if existing else 0.0,
@@ -662,6 +899,7 @@ class PoolState:
                         existing[4] if existing else 0.0,
                         existing[5] if existing else '[]',
                         result.get('last_error', 'usage-failed'),
+                        prev_errors + 1,
                     ),
                 )
 
@@ -782,11 +1020,55 @@ class PoolState:
             return False
         return five_h > MIN_REMAINING and wk > MIN_REMAINING
 
+    def quarantine_account(
+        self,
+        account_id: str,
+        reason: str,
+        t3_dir: Path | None = None,
+        app_data_dir: str = 'antigravity-acp',
+        expected_epoch: int | None = None,
+    ) -> tuple[bool, dict | None]:
+        """Quarantine a ToS-disabled or verification-required account under pool.lock."""
+        accounts = load_accounts(self.root)
+        target = next((a for a in accounts if a['id'] == account_id), None)
+        if target is None:
+            return (False, None)
+        cur_epoch = int(target.get('epoch', 0))
+        if expected_epoch is not None and cur_epoch != expected_epoch:
+            return (False, None)
+
+        if reason == 'upstream-tos-disabled':
+            if not target.get('enabled', True) and target.get('excludedReason') == reason:
+                return (False, None)
+            target['enabled'] = False
+            target['excludedReason'] = reason
+            save_accounts(accounts, self.root)
+            self.accounts = accounts
+            self.clear_cooldown(account_id)
+        else:
+            self.set_cooldown(account_id, time.time() + VERIFICATION_COOLDOWN_SECONDS, reason)
+
+        self.record_event(account_id, 'pool:quarantine', reason)
+        self.bump_selection_revision()
+
+        if self.manual_pin_id() == account_id:
+            self.clear_manual_pin()
+
+        promoted: dict | None = None
+        if self.active_id() == account_id:
+            with self.db() as db:
+                db.execute("DELETE FROM preferences WHERE key = 'active'")
+            promoted = self.select_account(app_data_dir=app_data_dir, refresh_usage=False)
+            fb = (t3_dir, app_data_dir) if t3_dir is not None else None
+            sync_all_t3_display_tokens(self.accounts, promoted, self.root, fallback_t3=fb)
+        return (True, promoted)
+
     def select_account(
         self,
         app_data_dir: str = 'antigravity-acp',
         refresh_usage: bool = True,
         expected_active: str | None = None,
+        expected_revision: int | None = None,
     ) -> dict | None:
         enabled = [a for a in self.accounts if a.get('enabled', True)]
         if not enabled:
@@ -800,17 +1082,19 @@ class PoolState:
             cooldowns = {r[0]: (r[1], r[2]) for r in db.execute('SELECT id, until, reason FROM accounts')}
 
         active_id = self.active_id()
+        manual_pin = self.manual_pin_id()
         # Tiers:
-        # 4 = verified healthy (both 5h & weekly > MIN_REMAINING)
-        # 3 = verified boundary/low-but-nonzero (not exhausted, >= 0.01 or == MIN_REMAINING)
-        # 2 = unknown / transient probe error (never confirmed zero, usable token)
+        # 4 = verified healthy (both 5h & weekly > MIN_REMAINING), single transient grace on active, or unrefreshed manual pin
+        # 3 = verified boundary/low-but-nonzero (not exhausted, > 0.0)
+        # 2 = unknown / stale / repeated transient probe error
         scored: list[tuple[int, int, float, dict]] = []
         for acct in enabled:
             until, _reason = cooldowns.get(acct['id'], (0.0, ''))
             if until > now:
                 continue
             info = self.get_quota(acct['id']) or {}
-            if info.get('last_error') in UNUSABLE_ERRORS:
+            err = info.get('last_error') or ''
+            if err in UNUSABLE_ERRORS:
                 continue
             try:
                 if ensure_profile_token(acct, app_data_dir, self.root) is None:
@@ -820,7 +1104,39 @@ class PoolState:
 
             five_h = info.get('five_hour')
             wk = info.get('weekly')
-            if info.get('last_ok_at') and not info.get('last_error'):
+            has_ok = bool(info.get('last_ok_at'))
+            age = (now - info['last_ok_at']) if has_ok else float('inf')
+            consec = int(info.get('consecutive_errors') or (1 if err else 0))
+            is_active = 1 if acct['id'] == active_id else 0
+
+            if has_ok and ((five_h is not None and five_h <= 0.0) or (wk is not None and wk <= 0.0)):
+                if not err or age <= ROUTING_CACHE_MAX_AGE:
+                    continue
+
+            active_grace = (
+                bool(is_active)
+                and has_ok
+                and _is_transient_probe_error(err)
+                and consec <= ACTIVE_TRANSIENT_GRACE_ERRORS
+                and age <= ACTIVE_TRANSIENT_GRACE_AGE
+                and five_h is not None
+                and wk is not None
+                and five_h > MIN_REMAINING
+                and wk > MIN_REMAINING
+            )
+            manual_pinned = (
+                bool(is_active)
+                and manual_pin == acct['id']
+                and consec <= ACTIVE_TRANSIENT_GRACE_ERRORS
+                and not (
+                    has_ok
+                    and not err
+                    and age <= ROUTING_CACHE_MAX_AGE
+                    and ((five_h is not None and five_h < MIN_REMAINING) or (wk is not None and wk < MIN_REMAINING))
+                )
+            )
+
+            if (has_ok and not err and age <= ROUTING_CACHE_MAX_AGE) or active_grace:
                 if (five_h is not None and five_h <= 0.0) or (wk is not None and wk <= 0.0):
                     continue
                 if five_h is not None and wk is not None and five_h > MIN_REMAINING and wk > MIN_REMAINING:
@@ -830,12 +1146,12 @@ class PoolState:
                     tier = 3
                     vals = [v for v in (five_h, wk) if v is not None]
                     score = min(vals) if vals else 0.0
-                is_active = 1 if acct['id'] == active_id else 0
                 scored.append((tier, is_active, score, acct))
+            elif manual_pinned:
+                vals = [v for v in (five_h, wk) if v is not None]
+                score = min(vals) if vals else 0.5
+                scored.append((4, 1, score, acct))
             else:
-                # Unknown / transient probe error ranks below verified accounts.
-                # If last known reading showed < MIN_REMAINING, keep it below healthy ones too.
-                is_active = 1 if acct['id'] == active_id else 0
                 scored.append((2, is_active, 0.0, acct))
 
         if not scored:
@@ -843,11 +1159,26 @@ class PoolState:
 
         scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
         chosen = scored[0][3]
-        if expected_active is None or active_id == expected_active:
+        cur_rev = self.selection_revision()
+        can_commit = (
+            (expected_active is None or active_id == expected_active)
+            and (expected_revision is None or cur_rev == expected_revision)
+        )
+        if can_commit:
             if chosen['id'] != active_id:
                 self.set_active(chosen)
+                self.clear_manual_pin()
+                self.bump_selection_revision()
                 self.record_event(chosen['id'], 'acp:select', 'switched-account')
             else:
+                if manual_pin == chosen['id']:
+                    info_c = self.get_quota(chosen['id']) or {}
+                    if (
+                        info_c.get('last_ok_at')
+                        and not info_c.get('last_error')
+                        and (now - info_c['last_ok_at']) <= ROUTING_CACHE_MAX_AGE
+                    ):
+                        self.clear_manual_pin()
                 self.record_event(chosen['id'], 'acp:select', 'active-account')
         return chosen
 
@@ -882,11 +1213,13 @@ class AcpSupervisor:
         auto_retire: bool = AUTO_RETIRE_DEFAULT,
         settle_quiet: float = SETTLE_QUIET_SECONDS,
         initial_probe_stale: bool = False,
+        launched_epoch: int | None = None,
     ):
         self.root = root
         self.agy_bin = agy_bin
         self.args = args
         self.account = account
+        self.launched_epoch = int(account.get('epoch', 0)) if launched_epoch is None else launched_epoch
         self.profile = profile
         self.t3_dir = t3_dir
         self.app_data_dir = app_data_dir
@@ -899,13 +1232,16 @@ class AcpSupervisor:
         self.client_requests: dict[tuple[str, str | int], str] = {}
         self.agent_requests: dict[tuple[str, str | int], str] = {}
         self.active_tools: set[tuple[str, str]] = set()
+        self.current_session_id: str | None = None
+        self.prompt_baselines: dict[tuple[str, str | int], tuple[str, tuple[int, int]]] = {}
+        self.pending_restriction_check: tuple[str, tuple[int, int], str, bool] | None = None
         self.pending_post_turn_check = initial_probe_stale
         self.expedite_probe = False
         self.last_probe_at = 0.0 if initial_probe_stale else time.monotonic()
 
         self.probe_lock = threading.Lock()
         self.probe_running = False
-        self.retirement_plan: tuple[int, str, dict] | None = None  # (gen, replacement_id, replacement_account)
+        self.retirement_plan: tuple[int, str | None, dict | None, bool] | None = None  # (gen, repl_id, repl_acct, force_quarantine)
 
         self.stdin_eof = False
         self.stdout_eof = False
@@ -938,6 +1274,13 @@ class AcpSupervisor:
             self.client_requests[key] = method
             # New request cancels any stale retirement plan.
             self.retirement_plan = None
+            if method == 'session/prompt':
+                params = msg.get('params')
+                sid = str(params.get('sessionId') or '') if isinstance(params, dict) else ''
+                if sid:
+                    self.current_session_id = sid
+                    db_path = find_conversation_db(self.profile, self.app_data_dir, sid)
+                    self.prompt_baselines[key] = (sid, read_conv_db_baseline(db_path))
         elif key is not None and ('result' in msg or 'error' in msg):
             self.agent_requests.pop(key, None)
 
@@ -961,13 +1304,17 @@ class AcpSupervisor:
             return
         if key is not None and ('result' in msg or 'error' in msg):
             req_method = self.client_requests.pop(key, None)
+            baseline_entry = self.prompt_baselines.pop(key, None)
             if req_method == 'session/prompt':
                 self.pending_post_turn_check = True
                 result = msg.get('result')
-                if isinstance(result, dict) and result.get('stopReason') == 'refusal':
+                is_refusal = isinstance(result, dict) and result.get('stopReason') == 'refusal'
+                has_error = 'error' in msg
+                if is_refusal or has_error:
                     self.expedite_probe = True
-                if 'error' in msg:
-                    self.expedite_probe = True
+                rpc_err_text = _extract_rpc_error_text(msg.get('error')) if has_error else ''
+                sid, base = baseline_entry if baseline_entry else (self.current_session_id or '', (0, 0))
+                self.pending_restriction_check = (sid, base, rpc_err_text, has_error or is_refusal)
             return
 
         if method == 'session/update':
@@ -1015,17 +1362,113 @@ class AcpSupervisor:
             and not self.to_t3_buf
         )
 
-    def _start_background_probe(self, gen: int, force_current: bool) -> None:
+    def _find_replacement_sequentially(self, state: PoolState) -> dict | None:
+        others = [a for a in state.accounts if a.get('enabled', True) and a['id'] != self.account['id']]
+        if not others:
+            state.record_event(self.account['id'], 'acp:retire-probe', 'no-other-accounts')
+            return None
+
+        now = time.time()
+        with state.db() as db:
+            cooldowns = {r[0]: r[1] for r in db.execute('SELECT id, until FROM accounts')}
+
+        # Pass 1: use cached healthy replacement first (zero subprocesses).
+        cached_healthy: list[tuple[float, dict]] = []
+        for cand in others:
+            info = state.get_quota(cand['id'])
+            if state.is_healthy_replacement(cand, info, cooldowns.get(cand['id'], 0.0), now, self.app_data_dir):
+                cached_healthy.append((min(info['five_hour'], info['weekly']), cand))
+        if cached_healthy:
+            cached_healthy.sort(key=lambda item: item[0], reverse=True)
+            return cached_healthy[0][1]
+
+        # Pass 2: probe candidates sequentially under one shared deadline, stopping at the first healthy one.
+        deadline = time.monotonic() + LAUNCH_TOTAL_BUDGET
+        for cand in others:
+            if time.monotonic() >= deadline - 0.1:
+                break
+            cd_until = cooldowns.get(cand['id'], 0.0)
+            if cd_until > time.time():
+                continue
+            info = state.probe_usage(
+                cand,
+                app_data_dir=self.app_data_dir,
+                force=False,
+                deadline=deadline,
+                timeout=LAUNCH_PROBE_TIMEOUT,
+            )
+            with state.db() as db:
+                row = db.execute('SELECT until FROM accounts WHERE id = ?', (cand['id'],)).fetchone()
+                cd_until = row[0] if row else 0.0
+            if state.is_healthy_replacement(cand, info, cd_until, time.time(), self.app_data_dir):
+                return cand
+
+        state.record_event(self.account['id'], 'acp:retire-probe', 'no-healthy-replacement')
+        return None
+
+    def _start_background_probe(
+        self,
+        gen: int,
+        run_quota: bool = True,
+        force_current: bool = True,
+        restriction_check: tuple[str, tuple[int, int], str, bool] | None = None,
+    ) -> None:
         with self.probe_lock:
             if self.probe_running:
                 return
             self.probe_running = True
-        self.last_probe_at = time.monotonic()
+        if run_quota:
+            self.last_probe_at = time.monotonic()
 
         def worker():
             try:
                 state = PoolState(self.root, self.agy_bin)
+
+                # Step 1: check provider-authored error provenance (never chat text) even without probing quota.
+                if restriction_check is not None:
+                    sid, base, rpc_err_text, retry_db = restriction_check
+                    kind = classify_provider_restriction(rpc_err_text)
+                    if kind is None and sid:
+                        db_path = find_conversation_db(self.profile, self.app_data_dir, sid)
+                        kind, saw_new = inspect_conv_db_restriction(db_path, base)
+                        if kind is None and retry_db and db_path is not None and not saw_new:
+                            time.sleep(0.12)
+                            kind, _ = inspect_conv_db_restriction(db_path, base)
+
+                    if kind in ('upstream-tos-disabled', 'verification-required'):
+                        with file_lock(self.root / 'pool.lock', deadline=time.monotonic() + 5.0):
+                            locked_state = PoolState(self.root, self.agy_bin)
+                            applied, promoted = locked_state.quarantine_account(
+                                self.account['id'],
+                                kind,
+                                t3_dir=self.t3_dir,
+                                app_data_dir=self.app_data_dir,
+                                expected_epoch=self.launched_epoch,
+                            )
+                        if applied:
+                            if promoted is None:
+                                best = self._find_replacement_sequentially(PoolState(self.root, self.agy_bin))
+                                if best is not None:
+                                    with file_lock(self.root / 'pool.lock', deadline=time.monotonic() + 2.0):
+                                        locked2 = PoolState(self.root, self.agy_bin)
+                                        if locked2.active_id() in (None, self.account['id']):
+                                            locked2.set_active(best)
+                                            locked2.clear_manual_pin()
+                                            locked2.bump_selection_revision()
+                                            fb = (self.t3_dir, self.app_data_dir) if self.t3_dir is not None else None
+                                            sync_all_t3_display_tokens(locked2.accounts, best, self.root, fallback_t3=fb)
+                                            promoted = best
+                            if self.auto_retire:
+                                with self.probe_lock:
+                                    self.retirement_plan = (gen, promoted['id'] if promoted else None, promoted, True)
+                            return
+
+                if not run_quota:
+                    return
+
                 cur_acct = next((a for a in state.accounts if a['id'] == self.account['id']), self.account)
+                if not cur_acct.get('enabled', True):
+                    return
                 cur_deadline = time.monotonic() + LAUNCH_PROBE_TIMEOUT + 2.0
                 cur_info = state.probe_usage(
                     cur_acct,
@@ -1039,34 +1482,12 @@ class AcpSupervisor:
                     return
 
                 state.record_event(self.account['id'], 'acp:retire-probe', 'below-reserve')
-                # Current account is below reserve (< 10%); give replacement probes their own full budget.
-                others = [a for a in state.accounts if a.get('enabled', True) and a['id'] != self.account['id']]
-                if not others:
-                    state.record_event(self.account['id'], 'acp:retire-probe', 'no-other-accounts')
+                # Current account is below reserve (< 10%); give replacement search its own full budget sequentially.
+                best = self._find_replacement_sequentially(state)
+                if best is None:
                     return
-                results = state.probe_accounts_parallel(
-                    others,
-                    app_data_dir=self.app_data_dir,
-                    force=False,
-                    total_budget=LAUNCH_TOTAL_BUDGET,
-                    per_probe_timeout=LAUNCH_PROBE_TIMEOUT,
-                )
-                now = time.time()
-                with state.db() as db:
-                    cooldowns = {r[0]: r[1] for r in db.execute('SELECT id, until FROM accounts')}
-
-                candidates: list[tuple[float, dict]] = []
-                for cand in others:
-                    info = results.get(cand['id']) or state.get_quota(cand['id'])
-                    if state.is_healthy_replacement(cand, info, cooldowns.get(cand['id'], 0.0), now, self.app_data_dir):
-                        candidates.append((min(info['five_hour'], info['weekly']), cand))
-                if not candidates:
-                    state.record_event(self.account['id'], 'acp:retire-probe', 'no-healthy-replacement')
-                    return
-                candidates.sort(key=lambda item: item[0], reverse=True)
-                best = candidates[0][1]
                 with self.probe_lock:
-                    self.retirement_plan = (gen, best['id'], best)
+                    self.retirement_plan = (gen, best['id'], best, False)
             except Exception as exc:
                 try:
                     PoolState(self.root, self.agy_bin).record_event(self.account['id'], 'acp:retire-probe', f'error:{type(exc).__name__}')
@@ -1109,34 +1530,43 @@ class AcpSupervisor:
 
         # Re-verify replacement under short global lock before committing switch.
         replacement = plan[2]
+        force_quarantine = plan[3]
         try:
             with file_lock(self.root / 'pool.lock', deadline=time.monotonic() + 2.0):
                 state = PoolState(self.root, self.agy_bin)
-                fresh = next((a for a in state.accounts if a['id'] == replacement['id']), None)
-                if fresh is None or not fresh.get('enabled', True):
-                    self.retirement_plan = None
-                    return False
-                with state.db() as db:
-                    row = db.execute('SELECT until FROM accounts WHERE id = ?', (fresh['id'],)).fetchone()
-                    cooldown_until = row[0] if row else 0.0
-                info = state.get_quota(fresh['id'])
-                if not state.is_healthy_replacement(fresh, info, cooldown_until, time.time(), self.app_data_dir):
-                    self.retirement_plan = None
-                    return False
-                # Only switch active preference if nobody else explicitly changed it away since probe,
-                # or if active is still our account.
-                cur_active = state.active_id()
-                if cur_active in (None, self.account['id']):
-                    state.set_active(fresh)
-                    state.record_event(fresh['id'], 'acp:retire', 'switched-account')
-                    if self.t3_dir is not None:
-                        new_prof = profile_dir_for(fresh['id'], self.root)
-                        ensure_profile_token(fresh, self.app_data_dir, self.root)
-                        sync_t3_display_token(new_prof, self.t3_dir, self.app_data_dir)
-                else:
-                    state.record_event(cur_active, 'acp:retire', 'kept-newer-active')
+                if replacement is not None:
+                    fresh = next((a for a in state.accounts if a['id'] == replacement['id']), None)
+                    if fresh is None or not fresh.get('enabled', True):
+                        if not force_quarantine:
+                            self.retirement_plan = None
+                            return False
+                        fresh = None
+                    else:
+                        with state.db() as db:
+                            row = db.execute('SELECT until FROM accounts WHERE id = ?', (fresh['id'],)).fetchone()
+                            cooldown_until = row[0] if row else 0.0
+                        info = state.get_quota(fresh['id'])
+                        if not state.is_healthy_replacement(fresh, info, cooldown_until, time.time(), self.app_data_dir):
+                            if not force_quarantine:
+                                self.retirement_plan = None
+                                return False
+                            fresh = None
+                    if fresh is not None:
+                        cur_active = state.active_id()
+                        if cur_active in (None, self.account['id']):
+                            state.set_active(fresh)
+                            state.clear_manual_pin()
+                            state.bump_selection_revision()
+                            state.record_event(fresh['id'], 'acp:retire', 'switched-account')
+                            fb = (self.t3_dir, self.app_data_dir) if self.t3_dir is not None else None
+                            sync_all_t3_display_tokens(state.accounts, fresh, self.root, fallback_t3=fb)
+                        else:
+                            state.record_event(cur_active, 'acp:retire', 'kept-newer-active')
+                elif force_quarantine:
+                    state.record_event(self.account['id'], 'acp:retire', 'quarantined-no-replacement')
         except TimeoutError:
-            return False
+            if not force_quarantine:
+                return False
 
         self.retired = True
         try:
@@ -1207,14 +1637,35 @@ class AcpSupervisor:
                 if self.to_err_buf:
                     sel.register(stderr_fd, selectors.EVENT_WRITE, 'stderr')
 
-                if self.auto_retire and self.pending_post_turn_check and self._is_idle_clean():
+                if self.pending_post_turn_check and self._is_idle_clean():
                     now_m = time.monotonic()
-                    if self.expedite_probe or (now_m - self.last_probe_at >= RETIRE_PROBE_DEBOUNCE):
-                        self.pending_post_turn_check = False
-                        self.expedite_probe = False
-                        self._start_background_probe(self.activity_gen, force_current=True)
-                    else:
-                        self.pending_post_turn_check = False
+                    restr = self.pending_restriction_check
+                    self.pending_restriction_check = None
+                    self.pending_post_turn_check = False
+                    expedited = self.expedite_probe
+                    self.expedite_probe = False
+
+                    run_quota = False
+                    if self.auto_retire:
+                        if expedited:
+                            exp_min = 0.0 if RETIRE_PROBE_DEBOUNCE == 0.0 else EXPEDITED_PROBE_MIN_INTERVAL
+                            if (now_m - self.last_probe_at) >= exp_min:
+                                if exp_min > 0.0:
+                                    cached = PoolState(self.root, self.agy_bin).get_quota(self.account['id']) or {}
+                                    if (time.time() - cached.get('last_attempt_at', 0.0)) >= exp_min:
+                                        run_quota = True
+                                else:
+                                    run_quota = True
+                        elif (now_m - self.last_probe_at) >= RETIRE_PROBE_DEBOUNCE:
+                            run_quota = True
+
+                    if restr is not None or run_quota:
+                        self._start_background_probe(
+                            self.activity_gen,
+                            run_quota=run_quota,
+                            force_current=run_quota,
+                            restriction_check=restr,
+                        )
 
                 if self._try_commit_retirement(stdin_fd, child):
                     return 0
@@ -1386,6 +1837,7 @@ def run_acp(args: list[str], root: Path = ROOT, agy_bin: Path | None = None) -> 
 
     enabled = [a for a in state.accounts if a.get('enabled', True)]
     expected_active = state.active_id()
+    expected_revision = state.selection_revision()
     blocking_probe = os.environ.get('AGY_POOL_BLOCKING_LAUNCH_PROBE', '0') == '1' or BLOCKING_LAUNCH_PROBE
     # Fast cache-first startup: only block on launch probes if forced, or no enabled account has cached quota.
     has_any_cache = any((state.get_quota(a['id']) or {}).get('last_ok_at') for a in enabled)
@@ -1394,12 +1846,28 @@ def run_acp(args: list[str], root: Path = ROOT, agy_bin: Path | None = None) -> 
 
     with file_lock(root / 'pool.lock', deadline=time.monotonic() + 5.0):
         state = PoolState(root, resolved_agy)
-        account = state.select_account(app_data_dir=app_data_dir, refresh_usage=False, expected_active=expected_active)
+        cur_rev = state.selection_revision()
+        if cur_rev != expected_revision:
+            # Explicit selection/quarantine changed while probing; honour the newer preference first.
+            account = state.select_account(
+                app_data_dir=app_data_dir,
+                refresh_usage=False,
+                expected_active=state.active_id(),
+                expected_revision=cur_rev,
+            )
+        else:
+            account = state.select_account(
+                app_data_dir=app_data_dir,
+                refresh_usage=False,
+                expected_active=expected_active,
+                expected_revision=expected_revision,
+            )
         if account is None:
             raise SystemExit('All enrolled Antigravity accounts are currently exhausted, cooling down, or missing tokens. Run `agy-pool status`.')
 
         acct_info = state.get_quota(account['id']) or {}
         initial_probe_stale = not acct_info.get('last_ok_at') or (time.time() - acct_info['last_ok_at']) >= USAGE_CACHE_TTL
+        launched_epoch = int(account.get('epoch', 0))
 
         profile = profile_dir_for(account['id'], root)
         token_path = ensure_profile_token(account, app_data_dir, root)
@@ -1429,6 +1897,7 @@ def run_acp(args: list[str], root: Path = ROOT, agy_bin: Path | None = None) -> 
         app_data_dir=app_data_dir,
         auto_retire=True,
         initial_probe_stale=initial_probe_stale,
+        launched_epoch=launched_epoch,
     )
     return supervisor.run()
 
@@ -1549,6 +2018,7 @@ def cmd_add(root: Path = ROOT, agy_bin: Path | None = None) -> int:
                 target_id = validate_account_id(existing['id'])
                 existing['credential'] = credential
                 existing['identity'] = identity
+                existing['epoch'] = int(existing.get('epoch', 0)) + 1
                 if email:
                     existing['email'] = email
             else:
@@ -1558,6 +2028,7 @@ def cmd_add(root: Path = ROOT, agy_bin: Path | None = None) -> int:
                     'identity': identity,
                     'email': email,
                     'enabled': True,
+                    'epoch': 0,
                     'credential': credential,
                 })
 
@@ -1575,6 +2046,7 @@ def cmd_add(root: Path = ROOT, agy_bin: Path | None = None) -> int:
             state = PoolState(root, resolved_agy)
             state.invalidate_account_state(target_id)
             state.save_quota_result(target_id, usage_info)
+            state.bump_selection_revision()
         print(f'Enrolled {email or target_id}. New Antigravity sessions can use it automatically.')
         return 0
     finally:
@@ -1654,6 +2126,8 @@ def cmd_remove(root: Path, agy_bin: Path | None, selectors: list[str]) -> int:
                 next_active = next((a for a in remaining if a.get('enabled', True)), None)
                 if next_active is not None:
                     db.execute("INSERT OR REPLACE INTO preferences VALUES ('active', ?)", (next_active['id'],))
+                db.execute("DELETE FROM preferences WHERE key = 'manual_pin'")
+        state.bump_selection_revision()
         for acct in targets:
             state.record_event(acct['id'], 'pool:remove', 'removed')
 
@@ -1688,11 +2162,40 @@ def cmd_use(root: Path, agy_bin: Path | None, selector: str) -> int:
         if chosen is None:
             raise SystemExit(f'Account not found: {selector}')
         if not chosen.get('enabled', True):
-            raise SystemExit(f"Account {chosen.get('email', chosen['id'])} is excluded.")
+            reason = chosen.get('excludedReason') or 'excluded'
+            raise SystemExit(f"Account {chosen.get('email', chosen['id'])} is excluded ({reason}).")
+        try:
+            if ensure_profile_token(chosen, 'antigravity-acp', state.root) is None:
+                raise SystemExit(f"Account {chosen.get('email', chosen['id'])} has no usable native token.")
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Account {chosen.get('email', chosen['id'])} token error: {exc}")
+
         state.clear_cooldown(chosen['id'])
+        state.reset_consecutive_errors(chosen['id'])
         state.set_active(chosen)
-        ensure_profile_token(chosen, 'antigravity-acp', state.root)
+        state.set_manual_pin(chosen['id'])
+        state.bump_selection_revision()
+        state.record_event(chosen['id'], 'pool:use', 'manual-active')
+        sync_all_t3_display_tokens(state.accounts, chosen, state.root)
         print(f"Active Antigravity account set to {chosen.get('email', chosen['id'])} (effective on next new session).")
+    return 0
+
+
+def cmd_enable(root: Path, agy_bin: Path | None, selector: str) -> int:
+    with file_lock(root / 'pool.lock'):
+        state = PoolState(root, agy_bin)
+        chosen = _resolve_account_selector(state.accounts, selector)
+        if chosen is None:
+            raise SystemExit(f'Account not found: {selector}')
+        chosen['enabled'] = True
+        chosen.pop('excludedReason', None)
+        chosen['epoch'] = int(chosen.get('epoch', 0)) + 1
+        save_accounts(state.accounts, state.root)
+        state.invalidate_account_state(chosen['id'])
+        state.bump_selection_revision()
+        state.record_event(chosen['id'], 'pool:enable', 'enabled')
+        label = chosen.get('email', chosen['id'])
+        print(f'Re-enabled {label} (quota cache cleared; run `agy-pool check` to verify).')
     return 0
 
 
@@ -1706,6 +2209,7 @@ Commands:
   refresh                     Alias for `status`
   add                         Enroll a new Google account via `agy acp --login`
   use <index|email|id>        Set the active account for the next new session
+  enable <index|email|id>     Re-enable an excluded account after appeal and clear stale quota cache
   remove <index|email|id>...  Remove one or more accounts (alias: `rm`)
   remove --all                Remove all enrolled accounts
   help, -h, --help            Show this help message
@@ -1736,7 +2240,8 @@ def main() -> int:
                 for index, account in enumerate(state.accounts, 1):
                     email = account.get('email', account['id'])
                     if not account.get('enabled', True):
-                        print(f'Account {index} — {email}: excluded')
+                        reason = account.get('excludedReason') or 'restricted'
+                        print(f'Account {index} — {email}: excluded ({reason})')
                         continue
                     info = state.get_quota(account['id']) or {}
                     if not info.get('last_error') and info.get('last_ok_at'):
@@ -1750,6 +2255,10 @@ def main() -> int:
             if len(args) != 2:
                 raise SystemExit('Usage: agy-pool use <index|email|id>')
             return cmd_use(ROOT, None, args[1])
+        if args[0] == 'enable':
+            if len(args) != 2:
+                raise SystemExit('Usage: agy-pool enable <index|email|id>')
+            return cmd_enable(ROOT, None, args[1])
         if args[0] in ('remove', 'rm'):
             return cmd_remove(ROOT, None, args[1:])
         if args[0] != 'acp':

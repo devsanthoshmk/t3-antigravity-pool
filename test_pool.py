@@ -39,6 +39,10 @@ if args == ['usage', '--json']:
     mode_file = Path(os.environ['FAKE_MODES'])
     modes = json.loads(mode_file.read_text()) if mode_file.exists() else {}
     m = modes.get(email, {'5h': 0.8, 'weekly': 0.9})
+    probe_log = os.environ.get('FAKE_PROBE_LOG')
+    if probe_log:
+        with open(probe_log, 'a', encoding='utf-8') as fh:
+            fh.write(email + '\\n')
     if m.get('sleep'):
         time.sleep(m['sleep'])
     if m.get('whitespace_err'):
@@ -133,6 +137,27 @@ if args and args[0] == 'acp' and '--login' not in args and '--help' not in args:
                 modes = json.loads(mode_file.read_text()) if mode_file.exists() else {}
                 modes['one@example.com'] = {'5h': 0.08, 'weekly': 0.80}
                 mode_file.write_text(json.dumps(modes))
+            if 'CONV_DB_TOS' in p_text:
+                conv_dir = Path(os.environ['GEMINI_HOME']) / 'antigravity-acp' / 'conversations'
+                conv_dir.mkdir(parents=True, exist_ok=True)
+                import sqlite3 as _sq
+                with _sq.connect(conv_dir / 'sess-1.db') as _db:
+                    _db.execute('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, payload BLOB, error_details BLOB)')
+                    _db.execute('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, payload TEXT)')
+                    err_msg = 'transport error (PermissionDenied, HTTP 403): upstream (code 403): This service has been disabled in this account for violation of Terms of Service. Please submit an appeal.'
+                    _db.execute('INSERT INTO steps (step_type, payload, error_details) VALUES (17, ?, ?)', (b'', err_msg.encode()))
+                    _db.execute('INSERT INTO gen_metadata (payload) VALUES (?)', (err_msg,))
+            if 'CHAT_QUOTES_TOS' in p_text:
+                conv_dir = Path(os.environ['GEMINI_HOME']) / 'antigravity-acp' / 'conversations'
+                conv_dir.mkdir(parents=True, exist_ok=True)
+                import sqlite3 as _sq
+                quote = 'User asked about: This service has been disabled in this account for violation of Terms of Service (antigravity.google/appeal).'
+                with _sq.connect(conv_dir / 'sess-1.db') as _db:
+                    _db.execute('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, payload BLOB, error_details BLOB)')
+                    _db.execute('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, payload TEXT)')
+                    _db.execute('INSERT INTO steps (step_type, payload, error_details) VALUES (15, ?, NULL)', (quote.encode(),))
+                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'sess-1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': quote}}}}) + '\\n')
+                sys.stdout.flush()
             if 'BIG_OUTPUT' in p_text:
                 big = 'X' * (512 * 1024)
                 sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'sess-1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': big}}}}) + '\\n')
@@ -603,9 +628,9 @@ class OptionBTests(unittest.TestCase):
                         return msg
 
             rpc(1, 'initialize', {'protocolVersion': 1})
-            # Expire replacement acc2 cache so retirement probe must invoke fake_agy for acc2 too!
+            # Expire replacement caches so retirement probe must invoke fake_agy for acc2 under tight budget!
             with state.db() as db:
-                db.execute("UPDATE quota_cache SET last_ok_at = 0 WHERE id = 'acc2'")
+                db.execute("UPDATE quota_cache SET last_ok_at = 0 WHERE id IN ('acc2', 'acc3')")
             rpc(2, 'session/prompt', {'sessionId': 'sess-1', 'prompt': [{'type': 'text', 'text': 'DROP_BELOW_10'}]})
             self.assertEqual(proc.wait(timeout=8), 0)
             self.assertEqual(pool.PoolState(self.root, self.fake_agy).active_id(), 'acc2')
@@ -692,6 +717,240 @@ class OptionBTests(unittest.TestCase):
 
         with self.assertRaises(SystemExit):
             pool.resolve_agy_bin(Path(pool.__file__))
+
+    def test_transient_probe_grace_and_manual_use_stickiness(self):
+        t3_dir = Path(self.tmp.name) / 't3-sticky'
+        t3_dir.mkdir()
+        pool.link_shared_t3_dirs(pool.profile_dir_for('acc1', self.root), t3_dir, 'antigravity-acp')
+        pool.link_shared_t3_dirs(pool.profile_dir_for('acc2', self.root), t3_dir, 'antigravity-acp')
+
+        now = time.time()
+        state = pool.PoolState(self.root, self.fake_agy)
+        state.set_active(state.accounts[0])
+        state.save_quota_result('acc1', {'last_ok_at': now - 60, 'last_attempt_at': now - 60, 'five_hour': 0.80, 'weekly': 0.90, 'ok': True, 'last_error': ''})
+        state.save_quota_result('acc2', {'last_ok_at': now - 30, 'last_attempt_at': now - 30, 'five_hour': 1.0, 'weekly': 1.0, 'ok': True, 'last_error': ''})
+        state.save_quota_result('acc3', {'last_ok_at': now - 30, 'last_attempt_at': now - 30, 'five_hour': 0.95, 'weekly': 1.0, 'ok': True, 'last_error': ''})
+
+        # Single transient failure on active account MUST NOT cause flip to higher-quota sibling.
+        state.save_quota_result('acc1', {'last_attempt_at': now - 5, 'ok': False, 'last_error': 'timeout'})
+        self.assertEqual(state.get_quota('acc1')['consecutive_errors'], 1)
+        chosen = state.select_account(refresh_usage=False)
+        self.assertEqual(chosen['id'], 'acc1')
+
+        # Second consecutive failure exhausts single-failure grace and allows failover.
+        state.save_quota_result('acc1', {'last_attempt_at': now - 2, 'ok': False, 'last_error': 'timeout'})
+        self.assertEqual(state.get_quota('acc1')['consecutive_errors'], 2)
+        chosen2 = state.select_account(refresh_usage=False)
+        self.assertEqual(chosen2['id'], 'acc2')
+
+        # Explicit `agy-pool use 1` resets consecutive_errors (preserving last_error history), syncs T3 token,
+        # bumps selection_revision, and stays sticky even if acc1's quota reading is older than routing cache cutoff.
+        with state.db() as db:
+            db.execute("UPDATE quota_cache SET last_ok_at = ? WHERE id = 'acc1'", (now - 7200,))
+        rev_before = state.selection_revision()
+        with contextlib.redirect_stdout(io.StringIO()):
+            pool.cmd_use(self.root, self.fake_agy, '1')
+        state2 = pool.PoolState(self.root, self.fake_agy)
+        self.assertGreater(state2.selection_revision(), rev_before)
+        self.assertEqual(state2.active_id(), 'acc1')
+        q1 = state2.get_quota('acc1')
+        self.assertEqual(q1['consecutive_errors'], 0)
+        self.assertEqual(q1['last_error'], 'timeout')
+        t3_tok = json.loads((t3_dir / 'antigravity-acp/antigravity-oauth-token').read_text(encoding='utf-8'))
+        self.assertEqual(t3_tok['id_token_email'], 'one@example.com')
+        self.assertEqual(state2.select_account(refresh_usage=False)['id'], 'acc1')
+
+        # Excluded account cannot be forced via `use`.
+        with self.assertRaises(SystemExit):
+            pool.cmd_use(self.root, self.fake_agy, '4')
+
+    def test_supervisor_quarantines_tos_disabled_and_epoch_fences_enable(self):
+        t3_dir = Path(self.tmp.name) / 't3-tos'
+        t3_dir.mkdir()
+        # Disable acc2 and acc3 so acc1 is the ONLY enabled account (verifies quarantine works with 0 replacements).
+        accounts = pool.load_accounts(self.root)
+        for a in accounts:
+            if a['id'] in ('acc2', 'acc3'):
+                a['enabled'] = False
+        pool.save_accounts(accounts, self.root)
+
+        state = pool.PoolState(self.root, self.fake_agy)
+        state.set_active(state.accounts[0])
+        now = time.time()
+        state.save_quota_result('acc1', {'last_ok_at': now, 'last_attempt_at': now, 'five_hour': 1.0, 'weekly': 1.0, 'ok': True, 'last_error': ''})
+
+        env = dict(
+            os.environ,
+            AGY_POOL_ROOT=str(self.root),
+            AGY_BIN=str(self.fake_agy),
+            FAKE_MODES=str(self.modes_file),
+            AGY_POOL_MODE='route',
+            AGY_POOL_AUTO_RETIRE='1',
+            AGY_POOL_SETTLE_SECONDS='0.1',
+            AGY_POOL_RETIRE_DEBOUNCE='300',
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(pool.__file__).resolve()), 'acp', '--gemini-dir', str(t3_dir), '--app-data-dir', 'antigravity-acp'],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            def rpc(i, method, params):
+                proc.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i, 'method': method, 'params': params}) + '\n')
+                proc.stdin.flush()
+                while True:
+                    line = proc.stdout.readline()
+                    self.assertTrue(line, 'Unexpected EOF')
+                    msg = json.loads(line)
+                    if msg.get('id') == i:
+                        return msg
+
+            rpc(1, 'initialize', {'protocolVersion': 1})
+            rpc(2, 'session/new', {})
+            rpc(3, 'session/prompt', {'sessionId': 'sess-1', 'prompt': [{'type': 'text', 'text': 'CONV_DB_TOS'}]})
+            # Even with RETIRE_DEBOUNCE=300 and NO replacements, provenance check quarantines acc1 and retires cleanly.
+            self.assertEqual(proc.wait(timeout=8), 0)
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        after = pool.PoolState(self.root, self.fake_agy)
+        acc1 = next(a for a in after.accounts if a['id'] == 'acc1')
+        self.assertFalse(acc1.get('enabled', True))
+        self.assertEqual(acc1.get('excludedReason'), 'upstream-tos-disabled')
+        self.assertIsNone(after.active_id())
+        self.assertFalse((t3_dir / 'antigravity-acp/antigravity-oauth-token').exists())
+
+        # Re-enabling via `cmd_enable` restores eligibility, clears stale quota cache, and bumps epoch.
+        with contextlib.redirect_stdout(io.StringIO()):
+            pool.cmd_enable(self.root, self.fake_agy, 'acc1')
+        enabled_state = pool.PoolState(self.root, self.fake_agy)
+        acc1_en = next(a for a in enabled_state.accounts if a['id'] == 'acc1')
+        self.assertTrue(acc1_en['enabled'])
+        self.assertNotIn('excludedReason', acc1_en)
+        self.assertEqual(acc1_en['epoch'], 1)
+        self.assertIsNone(enabled_state.get_quota('acc1'))
+
+        # Delayed quarantine from stale epoch=0 MUST be ignored after epoch bump!
+        applied, _ = enabled_state.quarantine_account('acc1', 'upstream-tos-disabled', expected_epoch=0)
+        self.assertFalse(applied)
+        self.assertTrue(pool.PoolState(self.root, self.fake_agy).accounts[0]['enabled'])
+
+    def test_supervisor_ignores_tos_phrase_quoted_in_model_chat_text(self):
+        t3_dir = Path(self.tmp.name) / 't3-quote'
+        t3_dir.mkdir()
+        self.set_modes({'one@example.com': {'5h': 0.80, 'weekly': 0.90}})
+        state = pool.PoolState(self.root, self.fake_agy)
+        state.set_active(state.accounts[0])
+
+        env = dict(
+            os.environ,
+            AGY_POOL_ROOT=str(self.root),
+            AGY_BIN=str(self.fake_agy),
+            FAKE_MODES=str(self.modes_file),
+            AGY_POOL_MODE='route',
+            AGY_POOL_AUTO_RETIRE='1',
+            AGY_POOL_SETTLE_SECONDS='0.1',
+            AGY_POOL_RETIRE_DEBOUNCE='300',
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(pool.__file__).resolve()), 'acp', '--gemini-dir', str(t3_dir), '--app-data-dir', 'antigravity-acp'],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            def rpc(i, method, params):
+                proc.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i, 'method': method, 'params': params}) + '\n')
+                proc.stdin.flush()
+                while True:
+                    line = proc.stdout.readline()
+                    self.assertTrue(line, 'Unexpected EOF')
+                    msg = json.loads(line)
+                    if msg.get('id') == i:
+                        return msg
+
+            rpc(1, 'initialize', {'protocolVersion': 1})
+            rpc(2, 'session/new', {})
+            rpc(3, 'session/prompt', {'sessionId': 'sess-1', 'prompt': [{'type': 'text', 'text': 'CHAT_QUOTES_TOS'}]})
+            time.sleep(0.35)
+            self.assertIsNone(proc.poll())  # Must NOT quarantine or retire!
+            rpc(4, 'session/prompt', {'sessionId': 'sess-1', 'prompt': [{'type': 'text', 'text': 'followup'}]})
+            self.assertTrue(pool.PoolState(self.root, self.fake_agy).accounts[0]['enabled'])
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    def test_sequential_replacement_probe_stops_on_first_healthy_account(self):
+        t3_dir = Path(self.tmp.name) / 't3-seq'
+        t3_dir.mkdir()
+        probe_log = Path(self.tmp.name) / 'probes.log'
+        self.set_modes({
+            'one@example.com': {'5h': 0.50, 'weekly': 0.90},
+            'two@example.com': {'5h': 0.85, 'weekly': 0.90},
+            'three@example.com': {'5h': 0.95, 'weekly': 0.95},
+        })
+        state = pool.PoolState(self.root, self.fake_agy)
+        state.set_active(state.accounts[0])
+
+        env = dict(
+            os.environ,
+            AGY_POOL_ROOT=str(self.root),
+            AGY_BIN=str(self.fake_agy),
+            FAKE_MODES=str(self.modes_file),
+            FAKE_PROBE_LOG=str(probe_log),
+            AGY_POOL_MODE='route',
+            AGY_POOL_AUTO_RETIRE='1',
+            AGY_POOL_SETTLE_SECONDS='0.1',
+            AGY_POOL_RETIRE_DEBOUNCE='0',
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(pool.__file__).resolve()), 'acp', '--gemini-dir', str(t3_dir), '--app-data-dir', 'antigravity-acp'],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            def rpc(i, method, params):
+                proc.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i, 'method': method, 'params': params}) + '\n')
+                proc.stdin.flush()
+                while True:
+                    line = proc.stdout.readline()
+                    self.assertTrue(line, 'Unexpected EOF')
+                    msg = json.loads(line)
+                    if msg.get('id') == i:
+                        return msg
+
+            rpc(1, 'initialize', {'protocolVersion': 1})
+            # Expire replacement caches so retirement must probe sequentially; acc2 should verify healthy and stop before acc3.
+            probe_log.unlink(missing_ok=True)
+            with state.db() as db:
+                db.execute("UPDATE quota_cache SET last_ok_at = 0 WHERE id IN ('acc2', 'acc3')")
+            rpc(2, 'session/prompt', {'sessionId': 'sess-1', 'prompt': [{'type': 'text', 'text': 'DROP_BELOW_10'}]})
+            self.assertEqual(proc.wait(timeout=8), 0)
+            self.assertEqual(pool.PoolState(self.root, self.fake_agy).active_id(), 'acc2')
+            probed = probe_log.read_text(encoding='utf-8').splitlines() if probe_log.exists() else []
+            self.assertIn('two@example.com', probed)
+            self.assertNotIn('three@example.com', probed)
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
 
 
 if __name__ == '__main__':
