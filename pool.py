@@ -1543,16 +1543,110 @@ def cmd_add(root: Path = ROOT, agy_bin: Path | None = None) -> int:
         shutil.rmtree(sign_in_dir, ignore_errors=True)
 
 
+def _resolve_account_selector(accounts: list[dict], selector: str) -> dict | None:
+    if selector.isdigit():
+        idx = int(selector)
+        if 1 <= idx <= len(accounts):
+            return accounts[idx - 1]
+        return None
+    low = selector.casefold()
+    return next(
+        (a for a in accounts if (a.get('email') or '').casefold() == low or a.get('id') == selector),
+        None,
+    )
+
+
+def _remove_profile_safely(profile: Path) -> None:
+    if profile.is_symlink():
+        profile.unlink()
+        return
+    if profile.exists():
+        shutil.rmtree(profile)
+
+
+def cmd_remove(root: Path, agy_bin: Path | None, selectors: list[str]) -> int:
+    if not selectors:
+        raise SystemExit('Usage: agy-pool remove <index|email|id>... | --all')
+    with file_lock(root / 'pool.lock'):
+        state = PoolState(root, agy_bin)
+        if not state.accounts:
+            raise SystemExit('No accounts enrolled.')
+
+        if selectors == ['--all']:
+            targets = list(state.accounts)
+        else:
+            if '--all' in selectors:
+                raise SystemExit('Cannot combine --all with specific account selectors.')
+            targets = []
+            seen_ids: set[str] = set()
+            for sel in selectors:
+                match = _resolve_account_selector(state.accounts, sel)
+                if match is None:
+                    raise SystemExit(f'Account not found: {sel}')
+                if match['id'] not in seen_ids:
+                    seen_ids.add(match['id'])
+                    targets.append(match)
+
+        remove_ids = {validate_account_id(a['id']) for a in targets}
+        remaining = [a for a in state.accounts if a['id'] not in remove_ids]
+
+        # Inspect any T3 binding from the active/removed profiles before deleting them.
+        t3_binding: tuple[Path, str] | None = None
+        for acct in targets:
+            bp = profile_dir_for(acct['id'], root) / 't3-binding.json'
+            if bp.exists() and not bp.is_symlink():
+                try:
+                    info = json.loads(bp.read_text(encoding='utf-8'))
+                    if isinstance(info.get('t3_dir'), str) and isinstance(info.get('app_data_dir'), str):
+                        t3_binding = (Path(info['t3_dir']), info['app_data_dir'])
+                        break
+                except (OSError, ValueError):
+                    pass
+
+        save_accounts(remaining, root)
+
+        active_id = state.active_id()
+        next_active: dict | None = None
+        with state.db() as db:
+            for acct_id in remove_ids:
+                db.execute('DELETE FROM accounts WHERE id = ?', (acct_id,))
+                db.execute('DELETE FROM quota_cache WHERE id = ?', (acct_id,))
+            if active_id in remove_ids:
+                db.execute("DELETE FROM preferences WHERE key = 'active'")
+                next_active = next((a for a in remaining if a.get('enabled', True)), None)
+                if next_active is not None:
+                    db.execute("INSERT OR REPLACE INTO preferences VALUES ('active', ?)", (next_active['id'],))
+        for acct in targets:
+            state.record_event(acct['id'], 'pool:remove', 'removed')
+
+        for acct in targets:
+            acct_id = validate_account_id(acct['id'])
+            _remove_profile_safely(profile_dir_for(acct_id, root))
+            lock_file = root / 'locks' / f'{acct_id}.lock'
+            if lock_file.exists() or lock_file.is_symlink():
+                lock_file.unlink(missing_ok=True)
+
+        if next_active is not None and t3_binding is not None:
+            t3_dir, app_data_dir = t3_binding
+            if t3_dir.exists():
+                new_prof = profile_dir_for(next_active['id'], root)
+                ensure_profile_token(next_active, app_data_dir, root)
+                sync_t3_display_token(new_prof, t3_dir, app_data_dir)
+
+        for acct in targets:
+            label = acct.get('email') or acct['id']
+            print(f'Removed {label}.')
+        if next_active is not None:
+            print(f"Active Antigravity account switched to {next_active.get('email', next_active['id'])}.")
+        elif active_id in remove_ids:
+            print('No eligible active account remaining. Run `agy-pool add` to enroll an account.')
+    return 0
+
+
 def cmd_use(root: Path, agy_bin: Path | None, selector: str) -> int:
     with file_lock(root / 'pool.lock'):
         state = PoolState(root, agy_bin)
-        chosen = None
-        if selector.isdigit():
-            idx = int(selector)
-            if 1 <= idx <= len(state.accounts):
-                chosen = state.accounts[idx - 1]
-        else:
-            chosen = next((a for a in state.accounts if (a.get('email') or '').casefold() == selector.casefold()), None)
+        chosen = _resolve_account_selector(state.accounts, selector)
         if chosen is None:
             raise SystemExit(f'Account not found: {selector}')
         if not chosen.get('enabled', True):
@@ -1564,11 +1658,36 @@ def cmd_use(root: Path, agy_bin: Path | None, selector: str) -> int:
     return 0
 
 
+HELP_TEXT = """Usage: agy-pool <command> [args]
+
+Manage enrolled Google accounts for the native Antigravity (`agy`) pool.
+
+Commands:
+  status [--cached]           Show account status and 5h/weekly quota (--cached skips live probes)
+  check                       Force live `agy usage --json` verification for every enabled account
+  refresh                     Alias for `status`
+  add                         Enroll a new Google account via `agy acp --login`
+  use <index|email|id>        Set the active account for the next new session
+  remove <index|email|id>...  Remove one or more accounts (alias: `rm`)
+  remove --all                Remove all enrolled accounts
+  help, -h, --help            Show this help message
+
+Environment:
+  AGY_POOL_ROOT               Pool data directory (default: ~/.local/share/t3-antigravity-pool)
+  AGY_BIN                     Path to the real official `agy` binary
+  AGY_POOL_MIN_REMAINING      Reserve quota fraction before rotating (default: 0.10)
+  AGY_POOL_AUTO_RETIRE        Retire idle sessions below reserve (1=on, 0=off; default: 1)
+"""
+
+
 def main() -> int:
     args = sys.argv[1:]
     route_only = os.environ.get('AGY_POOL_MODE') == 'route'
 
     if not route_only:
+        if not args or args[0] == 'help' or (args[0] != 'acp' and any(a in ('--help', '-h') for a in args)):
+            print(HELP_TEXT, end='')
+            return 0
         if args == ['add']:
             return cmd_add(ROOT)
         if args in (['status'], ['status', '--cached'], ['check'], ['refresh']):
@@ -1589,8 +1708,15 @@ def main() -> int:
                 return 0
             cmd_status(state, refresh=(args != ['status', '--cached']))
             return 0
-        if len(args) == 2 and args[0] == 'use':
+        if args[0] == 'use':
+            if len(args) != 2:
+                raise SystemExit('Usage: agy-pool use <index|email|id>')
             return cmd_use(ROOT, None, args[1])
+        if args[0] in ('remove', 'rm'):
+            return cmd_remove(ROOT, None, args[1:])
+        if args[0] != 'acp':
+            sys.stderr.write(f'Unknown command: {" ".join(args)}\n\n{HELP_TEXT}')
+            return 2
 
     if is_routable_acp(args):
         return run_acp(args, ROOT)

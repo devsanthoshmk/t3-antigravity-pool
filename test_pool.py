@@ -423,6 +423,73 @@ class OptionBTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pool.parse_acp_dir_args(['acp', '--app-data-dir', 'a/b'])
 
+    def test_cli_help_and_unknown_command(self):
+        for args in ([], ['help'], ['--help'], ['-h'], ['remove', '--help']):
+            res = self.run_shim(args, route_only=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn('Usage: agy-pool', res.stdout)
+            self.assertIn('remove <index|email|id>', res.stdout)
+
+        bad = self.run_shim(['bogus-cmd'], route_only=False)
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn('Unknown command: bogus-cmd', bad.stderr)
+        self.assertIn('Usage: agy-pool', bad.stderr)
+
+        # Route mode must still forward --help to real agy, not pool help.
+        res_route_help = self.run_shim(['--help'], route_only=True)
+        self.assertEqual(json.loads(res_route_help.stdout)['args'], ['--help'])
+
+    def test_cli_remove_by_index_email_multiple_and_all_preserves_t3_data(self):
+        t3_dir = Path(self.tmp.name) / 't3-keep'
+        t3_dir.mkdir()
+        state = pool.PoolState(self.root, self.fake_agy)
+        state.set_active(state.accounts[0])
+        prof1 = pool.profile_dir_for('acc1', self.root)
+        pool.ensure_profile_token(state.accounts[0], 'antigravity-acp', self.root)
+        pool.link_shared_t3_dirs(prof1, t3_dir, 'antigravity-acp')
+        # Put a real T3 conversation file in shared brain & conversations; remove must NEVER delete it.
+        conv_file = t3_dir / 'antigravity-acp/conversations/keep-me.db'
+        conv_file.write_text('important-chat', encoding='utf-8')
+        brain_file = t3_dir / 'antigravity-acp/brain/note.md'
+        brain_file.write_text('important-note', encoding='utf-8')
+        state.save_quota_result('acc1', {'last_ok_at': time.time(), 'last_attempt_at': time.time(), 'five_hour': 0.5, 'weekly': 0.5, 'ok': True, 'last_error': ''})
+        state.set_cooldown('acc1', time.time() + 600, 'quota-exhausted')
+
+        # Remove active acc1 (index 1) and restricted acc4 (email) together.
+        res = self.run_shim(['remove', '1', 'four@example.com'])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('Removed one@example.com.', res.stdout)
+        self.assertIn('Removed four@example.com.', res.stdout)
+        self.assertIn('Active Antigravity account switched to two@example.com.', res.stdout)
+
+        # Verify shared T3 files are completely intact, while acc1 profile/cache/cooldown are removed.
+        self.assertEqual(conv_file.read_text(encoding='utf-8'), 'important-chat')
+        self.assertEqual(brain_file.read_text(encoding='utf-8'), 'important-note')
+        self.assertFalse(prof1.exists())
+        state2 = pool.PoolState(self.root, self.fake_agy)
+        self.assertEqual([a['id'] for a in state2.accounts], ['acc2', 'acc3'])
+        self.assertEqual(state2.active_id(), 'acc2')
+        self.assertIsNone(state2.get_quota('acc1'))
+        with state2.db() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM accounts WHERE id='acc1'").fetchone())
+
+        # Missing selector returns non-zero cleanly while accounts exist.
+        res_missing = self.run_shim(['remove', 'nonexistent@example.com'])
+        self.assertNotEqual(res_missing.returncode, 0)
+        self.assertIn('Account not found', res_missing.stderr)
+
+        # Remove remaining via `rm --all`.
+        res_all = self.run_shim(['rm', '--all'])
+        self.assertEqual(res_all.returncode, 0, res_all.stderr)
+        self.assertIn('No eligible active account remaining', res_all.stdout)
+        state3 = pool.PoolState(self.root, self.fake_agy)
+        self.assertEqual(state3.accounts, [])
+        self.assertIsNone(state3.active_id())
+
+        res_empty = self.run_shim(['remove', '1'])
+        self.assertNotEqual(res_empty.returncode, 0)
+        self.assertIn('No accounts enrolled', res_empty.stderr)
+
     def test_route_mode_and_self_recursion_guard(self):
         # route_only must pass `acp --login` and `status` untouched to agy.
         res_login = self.run_shim(['acp', '--login', '--gemini-dir', '/tmp/x'], route_only=True)

@@ -81,11 +81,25 @@ Force a fresh `agy usage --json` verification across every account:
 agy-pool check
 ```
 
-Manually pin a specific account as active for the next new session (by 1-based index or email):
+Manually pin a specific account as active for the next new session (by 1-based index, email, or account ID):
 
 ```sh
 agy-pool use 2
 agy-pool use user@example.com
+```
+
+Remove enrolled accounts safely (deletes only that account's isolated credentials/cache while keeping shared T3 Code conversations intact):
+
+```sh
+agy-pool remove 1
+agy-pool remove user@example.com
+agy-pool rm --all
+```
+
+Show full CLI help:
+
+```sh
+agy-pool --help
 ```
 
 ---
@@ -143,7 +157,7 @@ Edit your T3 Code `settings.json` and expand `~` to your absolute home directory
 
 ## Running Tests
 
-The isolated test suite (`8` tests) uses temporary directories and a mock `agy` binary—covering the 10% reserve rules, parallel shared-deadline probing, legacy cache migration and error preservation, idle-boundary retirement, outliving tool/RPC protection, mid-settle abort on new prompts, T3 binding safety, and `AGY_POOL_MODE` isolation—without touching live credentials or network endpoints:
+The isolated test suite (`10` tests) uses temporary directories and a mock `agy` binary—covering the 10% reserve rules, parallel shared-deadline probing, legacy cache migration and error preservation, idle-boundary retirement, outliving tool/RPC protection, mid-settle abort on new prompts, T3 binding safety, `AGY_POOL_MODE` isolation, CLI help, and safe account removal—without touching live credentials or network endpoints:
 
 ```sh
 python3 test_pool.py -v
