@@ -157,7 +157,7 @@ Edit your T3 Code `settings.json` and expand `~` to your absolute home directory
 
 ## Running Tests
 
-The isolated test suite (`11` tests) uses temporary directories and a mock `agy` binary—covering the 10% reserve rules, parallel shared-deadline probing, legacy cache migration and error preservation, idle-boundary retirement, outliving tool/RPC protection, mid-settle abort on new prompts, T3 binding safety, `AGY_POOL_MODE` / `SSH_CONNECTION` isolation, CLI help, and safe account removal—without touching live credentials or network endpoints:
+The isolated test suite (`12` tests) uses temporary directories and a mock `agy` binary—covering the 10% reserve rules, parallel shared-deadline probing, legacy cache migration and error preservation, idle-boundary retirement, outliving tool/RPC protection, mid-settle abort on new prompts, T3 binding safety, `AGY_POOL_MODE` / `SSH_CONNECTION` isolation, `agy-pool add` file-storage enrollment, CLI help, and safe account removal—without touching live credentials or network endpoints:
 
 ```sh
 python3 test_pool.py -v

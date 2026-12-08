@@ -78,6 +78,21 @@ if args == ['usage', '--json']:
     }))
     sys.exit(0)
 
+if args and args[0] == 'acp' and '--login' in args and os.environ.get('FAKE_LOGIN_SIMULATE') == '1':
+    gdir = Path(args[args.index('--gemini-dir') + 1])
+    if os.environ.get('FAKE_LOGIN_NO_TOKEN') == '1':
+        sys.exit(0)
+    if os.environ.get('DBUS_SESSION_BUS_ADDRESS') or not os.environ.get('SSH_CONNECTION'):
+        sys.exit(0)  # Simulate keyring hijack when DBUS is present or SSH_CONNECTION missing
+    app = gdir / 'antigravity-acp'
+    app.mkdir(parents=True, exist_ok=True)
+    (app / 'antigravity-oauth-token').write_text(json.dumps({
+        'token': {'access_token': 'a', 'token_type': 'Bearer', 'refresh_token': 'r-new', 'expiry': '2099-01-01T00:00:00Z', 'expires_in': 3600},
+        'auth_method': 'consumer',
+        'id_token_email': 'newuser@example.com',
+    }))
+    sys.exit(0)
+
 if args and args[0] == 'acp' and '--login' not in args and '--help' not in args:
     # Stateful fake ACP child supporting split-line probes, agent->client RPCs, outliving tools, and large frames.
     for raw in sys.stdin:
@@ -516,6 +531,37 @@ class OptionBTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn('one@example.com: eligible [5h: 25.0%, weekly: 40.0%]', res.stdout)
+
+    def test_cmd_add_forces_file_storage_env_and_errors_if_token_missing(self):
+        self.set_modes({'newuser@example.com': {'5h': 0.85, 'weekly': 0.90}})
+        env = dict(
+            os.environ,
+            AGY_POOL_ROOT=str(self.root),
+            AGY_BIN=str(self.fake_agy),
+            FAKE_MODES=str(self.modes_file),
+            FAKE_LOGIN_SIMULATE='1',
+            DBUS_SESSION_BUS_ADDRESS='unix:path=/tmp/fake-dbus',
+        )
+        env.pop('SSH_CONNECTION', None)
+        env.pop('AGY_POOL_MODE', None)
+
+        res = subprocess.run(
+            [sys.executable, str(Path(pool.__file__).resolve()), 'add'],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('Enrolled newuser@example.com', res.stdout)
+        state = pool.PoolState(self.root, self.fake_agy)
+        self.assertIn('newuser@example.com', [a.get('email') for a in state.accounts])
+
+        # Missing token file after rc=0 must print an explicit error instead of exiting silently.
+        env_no_tok = dict(env, FAKE_LOGIN_NO_TOKEN='1')
+        res_err = subprocess.run(
+            [sys.executable, str(Path(pool.__file__).resolve()), 'add'],
+            env=env_no_tok, capture_output=True, text=True, timeout=20,
+        )
+        self.assertNotEqual(res_err.returncode, 0)
+        self.assertIn('no file-stored OAuth token was written', res_err.stderr)
 
     def test_route_mode_and_self_recursion_guard(self):
         # route_only must pass `acp --login` and `status` untouched to agy.

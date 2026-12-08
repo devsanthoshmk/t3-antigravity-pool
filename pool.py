@@ -466,7 +466,7 @@ def run_isolated_usage_probe(token_payload: dict, agy_bin: Path, timeout: float)
         usage_tok = usage_home / '.gemini/antigravity-cli/antigravity-oauth-token'
         private_json(usage_tok, token_payload)
 
-        env = {k: v for k, v in os.environ.items() if k != 'GEMINI_HOME'}
+        env = {k: v for k, v in os.environ.items() if k not in ('GEMINI_HOME', 'DBUS_SESSION_BUS_ADDRESS')}
         env['HOME'] = str(usage_home)
         env['USERPROFILE'] = str(usage_home)
         env['SSH_CONNECTION'] = env.get('SSH_CONNECTION') or '127.0.0.1 0 127.0.0.1 0'
@@ -1462,7 +1462,13 @@ def cmd_add(root: Path = ROOT, agy_bin: Path | None = None) -> int:
     ensure_private_dir(root / 'sign-ins')
     sign_in_dir = Path(tempfile.mkdtemp(prefix='signin-', dir=str(root / 'sign-ins')))
     os.chmod(sign_in_dir, 0o700)
-    env = dict(os.environ, GEMINI_HOME=str(sign_in_dir), AGY_ACP_FORCE_FILE_STORAGE='1', AGY_CLI_DISABLE_AUTO_UPDATE='true')
+    env = {k: v for k, v in os.environ.items() if k != 'DBUS_SESSION_BUS_ADDRESS'}
+    env['HOME'] = str(sign_in_dir)
+    env['USERPROFILE'] = str(sign_in_dir)
+    env['GEMINI_HOME'] = str(sign_in_dir)
+    env['SSH_CONNECTION'] = env.get('SSH_CONNECTION') or '127.0.0.1 0 127.0.0.1 0'
+    env['AGY_ACP_FORCE_FILE_STORAGE'] = '1'
+    env['AGY_CLI_DISABLE_AUTO_UPDATE'] = 'true'
     try:
         res = subprocess.run(
             [str(resolved_agy), 'acp', '--gemini-dir', str(sign_in_dir), '--app-data-dir', 'antigravity-acp', '--login'],
@@ -1470,8 +1476,13 @@ def cmd_add(root: Path = ROOT, agy_bin: Path | None = None) -> int:
         )
         oauth_file = sign_in_dir / 'antigravity-acp/antigravity-oauth-token'
         acp_file = sign_in_dir / 'antigravity-acp/acp_token.json'
-        if res.returncode != 0 or (not oauth_file.exists() and not acp_file.exists()):
-            return res.returncode or 1
+        if res.returncode != 0:
+            return res.returncode
+        if not oauth_file.exists() and not acp_file.exists():
+            raise SystemExit(
+                'Login exited cleanly, but no file-stored OAuth token was written. '
+                'Ensure `agy` is using file storage and retry `agy-pool add`.'
+            )
 
         email = ''
         credential = {}
