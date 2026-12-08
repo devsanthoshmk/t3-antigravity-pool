@@ -984,6 +984,61 @@ class OptionBTests(unittest.TestCase):
                 proc.kill()
                 proc.wait()
 
+    def test_full_check_switches_exhausted_active_and_clears_selection_when_all_exhausted(self):
+        state = pool.PoolState(self.root, self.fake_agy)
+        state.set_active(state.accounts[0])
+        state.set_manual_pin('acc1')
+        t3_dir = Path(self.tmp.name) / 't3-status'
+        t3_dir.mkdir()
+        profile = pool.profile_dir_for('acc1', self.root)
+        pool.ensure_profile_token(state.accounts[0], 'antigravity-acp', self.root)
+        pool.link_shared_t3_dirs(profile, t3_dir, 'antigravity-acp')
+        pool.sync_t3_display_token(profile, t3_dir, 'antigravity-acp')
+        display_token = t3_dir / 'antigravity-acp/antigravity-oauth-token'
+        self.set_modes({
+            'one@example.com': {'5h': 0.0, 'weekly': 0.08},
+            'two@example.com': {'5h': 0.75, 'weekly': 0.28},
+            'three@example.com': {'5h': 0.88, 'weekly': 0.73},
+        })
+
+        cached = self.run_shim(['check', '--cached'])
+        self.assertIn('one@example.com (active)', cached.stdout)
+        result = self.run_shim(['check'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('one@example.com: cooldown (quota-exhausted', result.stdout)
+        self.assertIn('three@example.com (active): eligible', result.stdout)
+        self.assertEqual(state.active_id(), 'acc3')
+        self.assertIsNone(state.manual_pin_id())
+        self.assertEqual(json.loads(display_token.read_text())['id_token_email'], 'three@example.com')
+
+        self.set_modes({
+            email: {'5h': 0.0, 'weekly': 0.5}
+            for email in ('one@example.com', 'two@example.com', 'three@example.com')
+        })
+        result = self.run_shim(['status'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(state.active_id())
+        self.assertNotIn('(active)', result.stdout)
+        self.assertFalse(display_token.exists())
+
+    def test_verification_cooldown_survives_inconclusive_probe_and_recovery_keeps_quota_cooldown(self):
+        state = pool.PoolState(self.root, self.fake_agy)
+        state.set_cooldown('acc1', time.time() + 3600, 'verification-required')
+        self.set_modes({'one@example.com': {'5h': 1.0, 'weekly': 1.0, 'prompt_fail': True}})
+
+        result = self.run_shim(['status', '1'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('ban check inconclusive', result.stdout)
+        cached = self.run_shim(['status', '1', '--cached'])
+        self.assertIn('cooldown (verification-required', cached.stdout)
+        self.assertNotEqual(self.run_shim(['use', '1']).returncode, 0)
+
+        self.set_modes({'one@example.com': {'5h': 0.0, 'weekly': 1.0}})
+        result = self.run_shim(['status', '--banned'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('ban released; cooldown (quota-exhausted', result.stdout)
+        self.assertNotEqual(state.active_id(), 'acc1')
+
     def test_check_runs_live_prompt_only_for_banned_accounts_and_unlocks_on_release(self):
         prompt_log = Path(self.tmp.name) / 'prompts.log'
         accts = pool.load_accounts(self.root)
@@ -998,7 +1053,7 @@ class OptionBTests(unittest.TestCase):
         })
         res1 = self.run_shim(['status'], extra_env={'FAKE_PROMPT_LOG': str(prompt_log)})
         self.assertEqual(res1.returncode, 0, res1.stderr)
-        self.assertIn('one@example.com: eligible [5h: 80.0%, weekly: 90.0%]', res1.stdout)
+        self.assertIn('one@example.com (active): eligible [5h: 80.0%, weekly: 90.0%]', res1.stdout)
         self.assertIn('still banned (upstream-tos-disabled; usage showed [5h: 100.0%, weekly: 100.0%])', res1.stdout)
         self.assertIn('four@example.com: excluded (restricted)', res1.stdout)
 
@@ -1016,7 +1071,7 @@ class OptionBTests(unittest.TestCase):
         })
         res2 = self.run_shim(['status', '--banned'], extra_env={'FAKE_PROMPT_LOG': str(prompt_log)})
         self.assertEqual(res2.returncode, 0, res2.stderr)
-        self.assertIn('three@example.com (active): ban released! eligible [5h: 100.0%, weekly: 100.0%]', res2.stdout)
+        self.assertIn('three@example.com: ban released! eligible [5h: 100.0%, weekly: 100.0%]', res2.stdout)
         self.assertNotIn('one@example.com', res2.stdout)
         prompted2 = prompt_log.read_text(encoding='utf-8').splitlines() if prompt_log.exists() else []
         self.assertEqual(prompted2, ['three@example.com'])

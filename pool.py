@@ -925,14 +925,26 @@ class PoolState:
             'ok': bool(row[0]) and not row[7],
         }
 
-    def save_quota_result(self, account_id: str, result: dict, deadline: float | None = None) -> None:
+    def save_quota_result(
+        self,
+        account_id: str,
+        result: dict,
+        deadline: float | None = None,
+        *,
+        clear_verification: bool = False,
+    ) -> bool:
         timeout = 5.0 if deadline is None else max(0.5, deadline - time.monotonic())
         with self.db(timeout=timeout) as db:
             existing = db.execute(
                 'SELECT last_ok_at, five_hour, weekly, reset_5h, reset_weekly, groups_json, consecutive_errors FROM quota_cache WHERE id = ?',
                 (account_id,),
             ).fetchone()
+            cleared_verification = False
             if result.get('ok'):
+                if clear_verification:
+                    cleared_verification = db.execute(
+                        "DELETE FROM accounts WHERE id = ? AND reason = 'verification-required'", (account_id,),
+                    ).rowcount > 0
                 five_h = result.get('five_hour')
                 weekly = result.get('weekly')
                 r5 = result.get('reset_5h', 0.0)
@@ -960,9 +972,13 @@ class PoolState:
                         rw if (weekly is not None and weekly <= 0.0) else 0.0,
                         time.time() + 300,
                     )
-                    db.execute('INSERT OR REPLACE INTO accounts VALUES (?, ?, ?)', (account_id, exhaust_until, 'quota-exhausted'))
+                    db.execute(
+                        'INSERT INTO accounts VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE '
+                        "SET until = excluded.until, reason = excluded.reason WHERE accounts.reason = 'quota-exhausted'",
+                        (account_id, exhaust_until, 'quota-exhausted'),
+                    )
                 else:
-                    db.execute('DELETE FROM accounts WHERE id = ?', (account_id,))
+                    db.execute("DELETE FROM accounts WHERE id = ? AND reason = 'quota-exhausted'", (account_id,))
             else:
                 # Preserve prior good reading, last_error history gets updated, consecutive_errors increments.
                 prev_errors = int(existing[6] or 0) if existing else 0
@@ -983,6 +999,8 @@ class PoolState:
                         prev_errors + 1,
                     ),
                 )
+
+        return cleared_verification
 
     def probe_usage(
         self,
@@ -1307,8 +1325,11 @@ class PoolState:
             if int(target.get('epoch', 0)) != expected_epoch:
                 return {'outcome': 'inconclusive', 'error': 'epoch-changed', 'usage': usage_info, 'prompt': prompt_res}
 
+            cleared_verification = False
             if usage_info:
-                locked.save_quota_result(acct_id, usage_info)
+                cleared_verification = locked.save_quota_result(
+                    acct_id, usage_info, clear_verification=bool(prompt_res.get('ok') and unlock_if_ok),
+                )
             saved_usage = locked.get_quota(acct_id) or usage_info
 
             restriction = prompt_res.get('restriction')
@@ -1326,14 +1347,11 @@ class PoolState:
                     'prompt': prompt_res,
                 }
 
-            with locked.db() as db:
-                cd_row = db.execute('SELECT until, reason FROM accounts WHERE id = ?', (acct_id,)).fetchone()
-            cd_reason = cd_row[1] if cd_row else ''
             was_restricted = (
                 not target.get('enabled', True)
                 or target.get('excludedReason') in RESTRICTED_EXCLUDED_REASONS
                 or bool(target.get('needs_live_verify'))
-                or cd_reason == 'verification-required'
+                or cleared_verification
             )
 
             if prompt_res.get('ok') and usage_info.get('ok'):
@@ -1343,7 +1361,6 @@ class PoolState:
                     target.pop('needs_live_verify', None)
                     target['epoch'] = int(target.get('epoch', 0)) + 1
                     save_accounts(locked.accounts, locked.root)
-                    locked.clear_cooldown(acct_id)
                     locked.reset_consecutive_errors(acct_id)
                     locked.bump_selection_revision()
                     locked.record_event(acct_id, 'pool:ban-released', 'verified-live-prompt')
@@ -1811,7 +1828,7 @@ class AcpSupervisor:
                 if self.to_err_buf:
                     sel.register(stderr_fd, selectors.EVENT_WRITE, 'stderr')
 
-                if self.pending_post_turn_check and self._is_idle_clean():
+                if self.pending_post_turn_check and not self.probe_running and self._is_idle_clean():
                     now_m = time.monotonic()
                     restr = self.pending_restriction_check
                     self.pending_restriction_check = None
@@ -2098,7 +2115,11 @@ def _print_account_status_line(
         u = ban_res.get('usage') or {}
         q_str = f"[5h: {format_pct(u.get('five_hour'))}, weekly: {format_pct(u.get('weekly'))}]"
         outcome = ban_res.get('outcome')
-        if outcome == 'released':
+        if outcome in ('released', 'ok') and cooldown[0] > now:
+            verified = 'ban released' if outcome == 'released' else 'live-verified'
+            wait_s = max(1, int(cooldown[0] - now))
+            print(f'Account {index} — {email}{marker}: {verified}; cooldown ({cooldown[1]}, retry in {wait_s}s) {q_str}')
+        elif outcome == 'released':
             below = ' (below reserve)' if state.is_account_below_reserve(u, now) else ''
             print(f'Account {index} — {email}{marker}: ban released! eligible{below} {q_str}')
         elif outcome == 'ok':
@@ -2208,7 +2229,21 @@ def cmd_status(root: Path, agy_bin: Path | None, args: list[str] | None = None) 
                     except Exception as exc:
                         ban_results[acct_id] = {'outcome': 'inconclusive', 'error': str(exc), 'usage': {}}
 
-    refreshed_state = PoolState(root, agy_bin) if not cached_only else state
+    if not (cached_only or banned_only or selectors or force_live):
+        # Re-read preferences after probes so a concurrent manual selection is scored as active.
+        with file_lock(root / 'pool.lock', deadline=time.monotonic() + 5.0):
+            refreshed_state = PoolState(root, agy_bin)
+            previous = refreshed_state.active_id()
+            chosen = refreshed_state.select_account(refresh_usage=False)
+            if chosen is None and previous is not None:
+                with refreshed_state.db() as db:
+                    db.execute("DELETE FROM preferences WHERE key = 'active'")
+                refreshed_state.clear_manual_pin()
+                refreshed_state.bump_selection_revision()
+            if (chosen['id'] if chosen else None) != previous:
+                sync_all_t3_display_tokens(refreshed_state.accounts, chosen, root)
+    else:
+        refreshed_state = PoolState(root, agy_bin) if not cached_only else state
     with refreshed_state.db() as db:
         refreshed_cooldowns = {r[0]: (r[1], r[2]) for r in db.execute('SELECT id, until, reason FROM accounts')}
     active = refreshed_state.active_id()
@@ -2454,7 +2489,10 @@ def cmd_use(root: Path, agy_bin: Path | None, selector: str) -> int:
         except (OSError, ValueError) as exc:
             raise SystemExit(f"Account {chosen.get('email', chosen['id'])} token error: {exc}")
 
-        state.clear_cooldown(chosen['id'])
+        with state.db() as db:
+            cooldown = db.execute('SELECT until, reason FROM accounts WHERE id = ?', (chosen['id'],)).fetchone()
+        if cooldown and cooldown[0] > time.time():
+            raise SystemExit(f"Account {chosen.get('email', chosen['id'])} is cooling down ({cooldown[1]}).")
         state.reset_consecutive_errors(chosen['id'])
         state.set_active(chosen)
         state.set_manual_pin(chosen['id'])
@@ -2529,7 +2567,7 @@ Manage enrolled Google accounts for the native Antigravity (`agy`) pool.
 
 Commands:
   status [acct] [--cached|--banned|--live]
-                                  Show & verify account status (alias: `check`)
+                                  Check quota and update the active account (alias: `check`)
                                     --cached  Skip live probes (read cache)
                                     --banned  Live-test (`hi`) only banned accounts
                                     --live    Force `hi` + usage probe on target

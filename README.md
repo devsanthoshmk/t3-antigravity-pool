@@ -72,9 +72,20 @@ agy-pool status --banned          # Live-test (`usage` + `hi`) only banned/restr
 agy-pool status 4 --live          # Force usage + live `hi` check on a specific account
 ```
 
-*(Every `status` flag works identically with `agy-pool check`.)*
+`agy-pool check` accepts the same arguments as `status`. A full live check
+refreshes the account selection after all probes finish. It keeps a healthy
+active account, promotes the best eligible replacement if needed, and clears
+the active selection when every account is unusable. The active marker and T3
+display token reflect the selection for the next ACP launch. An ACP process
+already serving a conversation keeps its credentials until it exits or retires.
 
-Manually pin a specific account as active for the next new session (by 1-based index, email, or account ID):
+`--cached` only displays local state. Scoped checks refresh the requested
+accounts and can quarantine or restore them when live verification confirms a
+change. Recovery checks run when invoked. A quota reading alone never clears a
+verification cooldown, and a successful live check can still leave the account
+cooling down if its quota is exhausted.
+
+Manually pin an eligible account for the next new session by 1-based index, email, or account ID. Accounts in an active cooldown are unavailable:
 
 ```sh
 agy-pool use 2
