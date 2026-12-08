@@ -75,10 +75,12 @@ Use cached quota without triggering fresh probes:
 agy-pool status --cached
 ```
 
-Force a fresh `agy usage --json` verification across every account:
+Force a fresh `agy usage --json` verification across enabled accounts—and automatically run an isolated `agy -p hi` live turn **only** on accounts previously flagged as banned/restricted (`upstream-tos-disabled`, `verification-required`, or `needs_live_verify`) to check whether an upstream ban has been released (auto-unlocking if confirmed):
 
 ```sh
 agy-pool check
+agy-pool check --banned           # Check only banned/restricted accounts
+agy-pool check 4 --live           # Force usage + live `hi` check on a specific account
 ```
 
 Manually pin a specific account as active for the next new session (by 1-based index, email, or account ID):
@@ -88,11 +90,11 @@ agy-pool use 2
 agy-pool use user@example.com
 ```
 
-Re-enable an excluded account after resolving an upstream restriction/appeal (clears stale quota cache and increments its quarantine epoch):
+Re-enable an excluded account after resolving an upstream restriction/appeal (automatically verifies ban release with `agy usage --json` + `agy -p hi` before unlocking, unless `--force` is passed):
 
 ```sh
 agy-pool enable 4
-agy-pool check
+agy-pool enable 4 --force         # Bypass live check (marks account for check on next `agy-pool check`)
 ```
 
 Remove enrolled accounts safely (deletes only that account's isolated credentials/cache while keeping shared T3 Code conversations intact):
@@ -166,7 +168,7 @@ Edit your T3 Code `settings.json` and expand `~` to your absolute home directory
 
 ## Running Tests
 
-The isolated test suite (`18` tests) uses temporary directories and a mock `agy` binary—covering the 10% reserve rules, parallel shared-deadline probing, sequential replacement probing, stale-replacement probe budgets, cache-first fast startup, transient-error grace and manual `use` stickiness, provider-authored ToS quarantine (`enable` + `epoch` fencing, ignoring quoted chat text), legacy cache migration and error preservation, idle-boundary retirement, outliving tool/RPC protection, mid-settle abort on new prompts, T3 binding safety, `AGY_POOL_MODE` / `SSH_CONNECTION` isolation, `agy-pool add` file-storage enrollment, CLI help, and safe account removal—without touching live credentials or network endpoints:
+The isolated test suite (`21` tests) uses temporary directories and a mock `agy` binary—covering the 10% reserve rules, parallel shared-deadline probing, sequential replacement probing, stale-replacement probe budgets, cache-first fast startup, transient-error grace and manual `use` stickiness, provider-authored ToS quarantine (`step_payload` inspection, ignoring `gen_metadata` / quoted chat text, `enable` verification, and `epoch` fencing), targeted ban-release verification (`check` / `check --banned` / `check <acct> --live`), legacy cache migration and error preservation, idle-boundary retirement, outliving tool/RPC protection, mid-settle abort on new prompts, T3 binding safety, `AGY_POOL_MODE` / `SSH_CONNECTION` isolation, `agy-pool add` file-storage enrollment, CLI help, and safe account removal—without touching live credentials or network endpoints:
 
 ```sh
 python3 test_pool.py -v

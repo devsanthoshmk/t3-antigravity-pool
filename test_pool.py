@@ -82,6 +82,34 @@ if args == ['usage', '--json']:
     }))
     sys.exit(0)
 
+if args and args[0] == '-p':
+    home = Path(os.environ['HOME'])
+    tok = home / '.gemini/antigravity-cli/antigravity-oauth-token'
+    data = json.loads(tok.read_text())
+    email = data.get('id_token_email', '')
+    mode_file = Path(os.environ['FAKE_MODES'])
+    modes = json.loads(mode_file.read_text()) if mode_file.exists() else {}
+    m = modes.get(email, {'5h': 0.8, 'weekly': 0.9})
+    prompt_log = os.environ.get('FAKE_PROMPT_LOG')
+    if prompt_log:
+        with open(prompt_log, 'a', encoding='utf-8') as fh:
+            fh.write(email + '\\n')
+    if m.get('tos_banned'):
+        msg = 'This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\\n\\nSubmit Appeal: https://antigravity.google.com/appeal'
+        print(json.dumps({'status': 'ERROR', 'response': '', 'error': msg, 'finished_reason': 'error'}))
+        sys.stderr.write(f'error: {msg}\\nAGY_ERROR: {{"short_error":"PERMISSION_DENIED (code 403): {msg}","status":"PERMISSION_DENIED","error_code":403}}\\n')
+        sys.exit(3)
+    if m.get('verify_required'):
+        msg = 'VALIDATION_REQUIRED: Please verify your account at https://accounts.google.com/signin/continue via cloudcode-pa.googleapis.com'
+        print(json.dumps({'status': 'ERROR', 'response': '', 'error': msg, 'finished_reason': 'error'}))
+        sys.stderr.write(f'error: {msg}\\n')
+        sys.exit(3)
+    if m.get('prompt_fail'):
+        print(json.dumps({'status': 'ERROR', 'response': '', 'error': 'temporary upstream error', 'finished_reason': 'error'}))
+        sys.exit(1)
+    print(json.dumps({'status': 'SUCCESS', 'response': 'Hi!', 'duration_seconds': 0.1, 'num_turns': 1}))
+    sys.exit(0)
+
 if args and args[0] == 'acp' and '--login' in args and os.environ.get('FAKE_LOGIN_SIMULATE') == '1':
     gdir = Path(args[args.index('--gemini-dir') + 1])
     if os.environ.get('FAKE_LOGIN_NO_TOKEN') == '1':
@@ -142,20 +170,21 @@ if args and args[0] == 'acp' and '--login' not in args and '--help' not in args:
                 conv_dir.mkdir(parents=True, exist_ok=True)
                 import sqlite3 as _sq
                 with _sq.connect(conv_dir / 'sess-1.db') as _db:
-                    _db.execute('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, payload BLOB, error_details BLOB)')
-                    _db.execute('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, payload TEXT)')
+                    _db.execute('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB, error_details BLOB)')
+                    _db.execute('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)')
                     err_msg = 'transport error (PermissionDenied, HTTP 403): upstream (code 403): This service has been disabled in this account for violation of Terms of Service. Please submit an appeal.'
-                    _db.execute('INSERT INTO steps (step_type, payload, error_details) VALUES (17, ?, ?)', (b'', err_msg.encode()))
-                    _db.execute('INSERT INTO gen_metadata (payload) VALUES (?)', (err_msg,))
+                    _db.execute('INSERT INTO steps (step_type, step_payload, error_details) VALUES (17, ?, NULL)', (err_msg.encode(),))
+                    _db.execute('INSERT INTO gen_metadata (data) VALUES (?)', (err_msg.encode(),))
             if 'CHAT_QUOTES_TOS' in p_text:
                 conv_dir = Path(os.environ['GEMINI_HOME']) / 'antigravity-acp' / 'conversations'
                 conv_dir.mkdir(parents=True, exist_ok=True)
                 import sqlite3 as _sq
                 quote = 'User asked about: This service has been disabled in this account for violation of Terms of Service (antigravity.google/appeal).'
                 with _sq.connect(conv_dir / 'sess-1.db') as _db:
-                    _db.execute('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, payload BLOB, error_details BLOB)')
-                    _db.execute('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, payload TEXT)')
-                    _db.execute('INSERT INTO steps (step_type, payload, error_details) VALUES (15, ?, NULL)', (quote.encode(),))
+                    _db.execute('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB, error_details BLOB)')
+                    _db.execute('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)')
+                    _db.execute('INSERT INTO steps (step_type, step_payload, error_details) VALUES (15, ?, NULL)', (quote.encode(),))
+                    _db.execute('INSERT INTO gen_metadata (data) VALUES (?)', (quote.encode(),))
                 sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'sess-1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': quote}}}}) + '\\n')
                 sys.stdout.flush()
             if 'BIG_OUTPUT' in p_text:
@@ -827,15 +856,18 @@ class OptionBTests(unittest.TestCase):
         self.assertIsNone(after.active_id())
         self.assertFalse((t3_dir / 'antigravity-acp/antigravity-oauth-token').exists())
 
-        # Re-enabling via `cmd_enable` restores eligibility, clears stale quota cache, and bumps epoch.
+        # Re-enabling via `cmd_enable` verifies ban release (`usage` + `hi`), restores eligibility, and bumps epoch.
         with contextlib.redirect_stdout(io.StringIO()):
-            pool.cmd_enable(self.root, self.fake_agy, 'acc1')
+            rc = pool.cmd_enable(self.root, self.fake_agy, 'acc1')
+        self.assertEqual(rc, 0)
         enabled_state = pool.PoolState(self.root, self.fake_agy)
         acc1_en = next(a for a in enabled_state.accounts if a['id'] == 'acc1')
         self.assertTrue(acc1_en['enabled'])
         self.assertNotIn('excludedReason', acc1_en)
         self.assertEqual(acc1_en['epoch'], 1)
-        self.assertIsNone(enabled_state.get_quota('acc1'))
+        q1 = enabled_state.get_quota('acc1')
+        self.assertIsNotNone(q1)
+        self.assertAlmostEqual(q1['five_hour'], 0.80)
 
         # Delayed quarantine from stale epoch=0 MUST be ignored after epoch bump!
         applied, _ = enabled_state.quarantine_account('acc1', 'upstream-tos-disabled', expected_epoch=0)
@@ -951,6 +983,96 @@ class OptionBTests(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+
+    def test_check_runs_live_prompt_only_for_banned_accounts_and_unlocks_on_release(self):
+        prompt_log = Path(self.tmp.name) / 'prompts.log'
+        accts = pool.load_accounts(self.root)
+        accts[2]['enabled'] = False
+        accts[2]['excludedReason'] = 'upstream-tos-disabled'
+        pool.save_accounts(accts, self.root)
+
+        self.set_modes({
+            'one@example.com': {'5h': 0.80, 'weekly': 0.90},
+            'two@example.com': {'5h': 0.70, 'weekly': 0.80},
+            'three@example.com': {'5h': 1.0, 'weekly': 1.0, 'tos_banned': True},
+        })
+        res1 = self.run_shim(['check'], extra_env={'FAKE_PROMPT_LOG': str(prompt_log)})
+        self.assertEqual(res1.returncode, 0, res1.stderr)
+        self.assertIn('still banned (upstream-tos-disabled; usage showed [5h: 100.0%, weekly: 100.0%])', res1.stdout)
+        self.assertIn('four@example.com: excluded (restricted)', res1.stdout)
+
+        # Healthy enabled accounts & legacy 'restricted' must NOT receive `-p hi` probes!
+        prompted = prompt_log.read_text(encoding='utf-8').splitlines() if prompt_log.exists() else []
+        self.assertEqual(prompted, ['three@example.com'])
+        self.assertFalse(pool.PoolState(self.root, self.fake_agy).accounts[2]['enabled'])
+
+        # Simulate upstream ban release and re-run `agy-pool check --banned`.
+        prompt_log.unlink(missing_ok=True)
+        self.set_modes({
+            'one@example.com': {'5h': 0.80, 'weekly': 0.90},
+            'two@example.com': {'5h': 0.70, 'weekly': 0.80},
+            'three@example.com': {'5h': 1.0, 'weekly': 1.0},
+        })
+        res2 = self.run_shim(['check', '--banned'], extra_env={'FAKE_PROMPT_LOG': str(prompt_log)})
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertIn('three@example.com: ban released! verified via agy usage + live prompt [5h: 100.0%, weekly: 100.0%]', res2.stdout)
+        self.assertNotIn('one@example.com', res2.stdout)
+        prompted2 = prompt_log.read_text(encoding='utf-8').splitlines() if prompt_log.exists() else []
+        self.assertEqual(prompted2, ['three@example.com'])
+        acc3 = pool.PoolState(self.root, self.fake_agy).accounts[2]
+        self.assertTrue(acc3['enabled'])
+        self.assertNotIn('excludedReason', acc3)
+
+    def test_enable_refuses_while_banned_force_sets_needs_live_verify_and_transient_keeps_excluded(self):
+        accts = pool.load_accounts(self.root)
+        accts[2]['enabled'] = False
+        accts[2]['excludedReason'] = 'upstream-tos-disabled'
+        pool.save_accounts(accts, self.root)
+
+        self.set_modes({'three@example.com': {'5h': 1.0, 'weekly': 1.0, 'tos_banned': True}})
+        res_fail = self.run_shim(['enable', '3'])
+        self.assertEqual(res_fail.returncode, 1)
+        self.assertIn('still restricted (upstream-tos-disabled; usage showed [5h: 100.0%, weekly: 100.0%])', res_fail.stdout)
+        self.assertFalse(pool.PoolState(self.root, self.fake_agy).accounts[2]['enabled'])
+
+        # Transient prompt failure must NEVER unlock a banned account.
+        self.set_modes({'three@example.com': {'5h': 1.0, 'weekly': 1.0, 'prompt_fail': True}})
+        res_inc = self.run_shim(['check', '3'])
+        self.assertEqual(res_inc.returncode, 0)
+        self.assertIn('ban check inconclusive', res_inc.stdout)
+        self.assertFalse(pool.PoolState(self.root, self.fake_agy).accounts[2]['enabled'])
+
+        # `--force` unlocks without live verify, clearing cache and marking `needs_live_verify`.
+        res_force = self.run_shim(['enable', '3', '--force'])
+        self.assertEqual(res_force.returncode, 0)
+        acc3 = pool.PoolState(self.root, self.fake_agy).accounts[2]
+        self.assertTrue(acc3['enabled'])
+        self.assertTrue(acc3.get('needs_live_verify'))
+
+        # Next `check 3` automatically runs `-p hi` because `needs_live_verify` is set, and re-quarantines if still banned!
+        self.set_modes({'three@example.com': {'5h': 1.0, 'weekly': 1.0, 'tos_banned': True}})
+        res_recheck = self.run_shim(['check', '3'])
+        self.assertEqual(res_recheck.returncode, 0)
+        self.assertIn('still banned (upstream-tos-disabled', res_recheck.stdout)
+        acc3_after = pool.PoolState(self.root, self.fake_agy).accounts[2]
+        self.assertFalse(acc3_after['enabled'])
+        self.assertEqual(acc3_after.get('excludedReason'), 'upstream-tos-disabled')
+        self.assertNotIn('needs_live_verify', acc3_after)
+
+    def test_check_targeted_live_quarantines_enabled_banned_account(self):
+        prompt_log = Path(self.tmp.name) / 'prompts-live.log'
+        self.set_modes({
+            'one@example.com': {'5h': 0.80, 'weekly': 0.90},
+            'three@example.com': {'5h': 1.0, 'weekly': 1.0, 'tos_banned': True},
+        })
+        res = self.run_shim(['check', '3', '--live'], extra_env={'FAKE_PROMPT_LOG': str(prompt_log)})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('three@example.com: still banned (upstream-tos-disabled', res.stdout)
+        prompted = prompt_log.read_text(encoding='utf-8').splitlines() if prompt_log.exists() else []
+        self.assertEqual(prompted, ['three@example.com'])
+        acc3 = pool.PoolState(self.root, self.fake_agy).accounts[2]
+        self.assertFalse(acc3['enabled'])
+        self.assertEqual(acc3.get('excludedReason'), 'upstream-tos-disabled')
 
 
 if __name__ == '__main__':

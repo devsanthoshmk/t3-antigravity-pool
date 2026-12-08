@@ -52,6 +52,7 @@ BLOCKING_LAUNCH_PROBE = os.environ.get('AGY_POOL_BLOCKING_LAUNCH_PROBE', '0') ==
 SAFE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 CONV_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
 UNUSABLE_ERRORS = {'missing-token', 'invalid-token', 'invalid-app-data-dir'}
+RESTRICTED_EXCLUDED_REASONS = {'upstream-tos-disabled', 'verification-required'}
 QUOTA_TEXT_HINT_RE = re.compile(r'(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|\b429\b|quota|rate.?limit)', re.IGNORECASE)
 TOS_DISABLED_RE = re.compile(
     r'(?:this service has been disabled in this account.*?(?:terms of service|antigravity\.google/appeal)'
@@ -483,10 +484,13 @@ def read_conv_db_baseline(db_path: Path | None) -> tuple[int, int]:
 
 
 def inspect_conv_db_restriction(db_path: Path | None, baseline: tuple[int, int]) -> tuple[str | None, bool]:
-    """Inspect only provider error rows (steps.step_type=17 / error_details) and gen_metadata above baseline."""
+    """Inspect only provider error rows (steps.step_type=17 / error_details) above baseline.
+
+    Never scans `gen_metadata` because `agy` stores full prompt/context protobufs there.
+    """
     if db_path is None or not db_path.exists() or db_path.is_symlink():
         return (None, False)
-    step_base, meta_base = baseline
+    step_base, _meta_base = baseline
     saw_new = False
     try:
         conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=0.5)
@@ -494,25 +498,18 @@ def inspect_conv_db_restriction(db_path: Path | None, baseline: tuple[int, int])
         return (None, False)
     try:
         try:
+            cols = {row[1] for row in conn.execute('PRAGMA table_info(steps)').fetchall()}
+            select_cols = [c for c in ('error_details', 'step_payload', 'payload') if c in cols]
+            if not select_cols:
+                return (None, False)
+            col_sql = ', '.join(select_cols)
             step_rows = conn.execute(
-                'SELECT error_details, payload FROM steps WHERE idx > ? AND (step_type = 17 OR error_details IS NOT NULL) ORDER BY idx DESC',
+                f'SELECT {col_sql} FROM steps WHERE idx > ? AND (step_type = 17 OR error_details IS NOT NULL) ORDER BY idx DESC',
                 (step_base,),
             ).fetchall()
             if step_rows:
                 saw_new = True
-            for err_det, payload in step_rows:
-                combined = '\n'.join(filter(None, (_decode_db_cell(err_det), _decode_db_cell(payload))))
-                kind = classify_provider_restriction(combined)
-                if kind:
-                    return (kind, True)
-        except sqlite3.Error:
-            pass
-
-        try:
-            meta_rows = conn.execute('SELECT * FROM gen_metadata WHERE idx > ? ORDER BY idx DESC', (meta_base,)).fetchall()
-            if meta_rows:
-                saw_new = True
-            for row in meta_rows:
+            for row in step_rows:
                 combined = '\n'.join(filter(None, (_decode_db_cell(cell) for cell in row)))
                 kind = classify_provider_restriction(combined)
                 if kind:
@@ -658,25 +655,46 @@ def _terminate_proc_group(proc: subprocess.Popen, grace: float = 1.5) -> None:
         pass
 
 
-def run_isolated_usage_probe(token_payload: dict, agy_bin: Path, timeout: float) -> tuple[dict, dict | None]:
-    """Run `agy usage --json` in a private temporary HOME; never mutates live ACP credentials."""
-    now = time.time()
-    with tempfile.TemporaryDirectory(prefix='agy-usage-') as tmp:
+@contextmanager
+def _isolated_agy_env(token_payload: dict, prefix: str = 'agy-probe-'):
+    """Create a temporary isolated HOME + file-storage env for one-off `agy` CLI probes."""
+    with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
         usage_home = Path(tmp)
         os.chmod(usage_home, 0o700)
         usage_tok = usage_home / '.gemini/antigravity-cli/antigravity-oauth-token'
         private_json(usage_tok, token_payload)
 
-        env = {k: v for k, v in os.environ.items() if k not in ('GEMINI_HOME', 'DBUS_SESSION_BUS_ADDRESS')}
+        env = {k: v for k, v in os.environ.items() if k not in ('GEMINI_HOME', 'DBUS_SESSION_BUS_ADDRESS', 'AGY_POOL_MODE')}
         env['HOME'] = str(usage_home)
         env['USERPROFILE'] = str(usage_home)
         env['SSH_CONNECTION'] = env.get('SSH_CONNECTION') or '127.0.0.1 0 127.0.0.1 0'
         env['AGY_CLI_DISABLE_AUTO_UPDATE'] = 'true'
         env['AGY_ACP_FORCE_FILE_STORAGE'] = '1'
+        yield usage_home, usage_tok, env
 
+
+def _read_updated_token(tok_path: Path) -> dict | None:
+    if not tok_path.exists():
+        return None
+    try:
+        return json.loads(tok_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+def _run_isolated_cli_probe(
+    token_payload: dict,
+    agy_bin: Path,
+    cmd_args: list[str],
+    timeout: float,
+    prefix: str,
+) -> tuple[int | None, str, str, str | None, dict | None]:
+    """Run an isolated `agy` CLI probe and return (rc, stdout, stderr, err_kind, updated_token)."""
+    with _isolated_agy_env(token_payload, prefix=prefix) as (usage_home, usage_tok, env):
         proc = subprocess.Popen(
-            [str(agy_bin), 'usage', '--json'],
+            [str(agy_bin), *cmd_args],
             env=env,
+            cwd=str(usage_home),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -684,13 +702,13 @@ def run_isolated_usage_probe(token_payload: dict, agy_bin: Path, timeout: float)
             preexec_fn=_make_preexec(new_session=True),
         )
         try:
-            stdout, _stderr = proc.communicate(timeout=max(0.5, timeout))
+            stdout, stderr = proc.communicate(timeout=max(0.5, timeout))
         except subprocess.TimeoutExpired:
             _terminate_proc_group(proc, grace=0.5)
-            return {'last_attempt_at': now, 'ok': False, 'last_error': 'timeout'}, None
+            return None, '', '', 'timeout', None
         except OSError:
             _terminate_proc_group(proc, grace=0.5)
-            return {'last_attempt_at': now, 'ok': False, 'last_error': 'spawn-error'}, None
+            return None, '', '', 'spawn-error', None
         finally:
             for stream in (proc.stdout, proc.stderr):
                 if stream is not None:
@@ -698,18 +716,81 @@ def run_isolated_usage_probe(token_payload: dict, agy_bin: Path, timeout: float)
                         stream.close()
                     except OSError:
                         pass
+        return proc.returncode, stdout, stderr, None, _read_updated_token(usage_tok)
 
-        updated_token = None
-        if usage_tok.exists():
+
+def run_isolated_usage_probe(token_payload: dict, agy_bin: Path, timeout: float) -> tuple[dict, dict | None]:
+    """Run `agy usage --json` in a private temporary HOME; never mutates live ACP credentials."""
+    now = time.time()
+    rc, stdout, _stderr, err_kind, updated_token = _run_isolated_cli_probe(
+        token_payload,
+        agy_bin,
+        ['usage', '--json'],
+        timeout=timeout,
+        prefix='agy-usage-',
+    )
+    if err_kind is not None:
+        return {'last_attempt_at': now, 'ok': False, 'last_error': err_kind}, None
+    if rc != 0:
+        return {'last_attempt_at': now, 'ok': False, 'last_error': 'usage-failed'}, updated_token
+    return parse_usage_json(stdout, now), updated_token
+
+
+def run_isolated_prompt_probe(token_payload: dict, agy_bin: Path, timeout: float = CLI_PROBE_TIMEOUT) -> tuple[dict, dict | None]:
+    """Run a tiny `agy -p hi` turn in an isolated HOME to test whether an account ban is lifted."""
+    print_timeout = max(5, int(timeout))
+    rc, stdout, stderr, err_kind, updated_token = _run_isolated_cli_probe(
+        token_payload,
+        agy_bin,
+        ['-p', 'hi', '--output-format', 'json', '--disable-slash-commands', '--effort', 'low', '--print-timeout', f'{print_timeout}s'],
+        timeout=timeout + 2.0,
+        prefix='agy-bancheck-',
+    )
+    if err_kind is not None:
+        return {'ok': False, 'status': err_kind, 'restriction': None, 'error': err_kind}, None
+
+    json_data = None
+    stripped = stdout.strip()
+    if stripped:
+        for candidate in (stripped, stripped.splitlines()[-1]):
             try:
-                updated_token = json.loads(usage_tok.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                updated_token = None
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    json_data = parsed
+                    break
+            except ValueError:
+                continue
 
-        if proc.returncode != 0:
-            return {'last_attempt_at': now, 'ok': False, 'last_error': 'usage-failed'}, updated_token
+    err_parts: list[str] = []
+    if isinstance(json_data, dict) and json_data.get('error'):
+        err_parts.append(str(json_data['error']))
+    if stderr.strip():
+        err_parts.append(stderr.strip())
+    if rc != 0 or (isinstance(json_data, dict) and str(json_data.get('status') or '').upper() == 'ERROR'):
+        if stdout.strip():
+            err_parts.append(stdout.strip())
 
-        return parse_usage_json(stdout, now), updated_token
+    restriction = classify_provider_restriction('\n'.join(err_parts))
+    if restriction:
+        return {'ok': False, 'status': restriction, 'restriction': restriction, 'error': restriction}, updated_token
+
+    if (
+        rc == 0
+        and isinstance(json_data, dict)
+        and str(json_data.get('status') or '').upper() != 'ERROR'
+        and not json_data.get('error')
+        and ('response' in json_data or 'status' in json_data)
+    ):
+        return {'ok': True, 'status': 'ok', 'restriction': None, 'error': ''}, updated_token
+
+    err_summary = ''
+    if isinstance(json_data, dict) and json_data.get('error'):
+        err_summary = str(json_data['error']).splitlines()[0].strip()
+    elif stderr.strip():
+        err_summary = stderr.strip().splitlines()[0].strip()
+    else:
+        err_summary = f'exit-{rc}' if rc else 'invalid-response'
+    return {'ok': False, 'status': 'prompt-failed', 'restriction': None, 'error': err_summary[:160]}, updated_token
 
 
 class PoolState:
@@ -1038,14 +1119,18 @@ class PoolState:
             return (False, None)
 
         if reason == 'upstream-tos-disabled':
-            if not target.get('enabled', True) and target.get('excludedReason') == reason:
+            if not target.get('enabled', True) and target.get('excludedReason') == reason and not target.get('needs_live_verify'):
                 return (False, None)
             target['enabled'] = False
             target['excludedReason'] = reason
+            target.pop('needs_live_verify', None)
             save_accounts(accounts, self.root)
             self.accounts = accounts
             self.clear_cooldown(account_id)
         else:
+            if target.pop('needs_live_verify', None):
+                save_accounts(accounts, self.root)
+                self.accounts = accounts
             self.set_cooldown(account_id, time.time() + VERIFICATION_COOLDOWN_SECONDS, reason)
 
         self.record_event(account_id, 'pool:quarantine', reason)
@@ -1181,6 +1266,95 @@ class PoolState:
                         self.clear_manual_pin()
                 self.record_event(chosen['id'], 'acp:select', 'active-account')
         return chosen
+
+    def verify_restricted_account(
+        self,
+        account: dict,
+        app_data_dir: str = 'antigravity-acp',
+        timeout: float = CLI_PROBE_TIMEOUT,
+        unlock_if_ok: bool = True,
+        precomputed_usage: dict | None = None,
+    ) -> dict:
+        """Run isolated `agy usage --json` + `agy -p hi` to verify whether a restricted account works."""
+        acct_id = validate_account_id(account['id'])
+        expected_epoch = int(account.get('epoch', 0))
+        try:
+            token_path = ensure_profile_token(account, app_data_dir, self.root)
+        except (OSError, ValueError):
+            return {'outcome': 'inconclusive', 'error': 'invalid-app-data-dir', 'usage': {}, 'prompt': {'ok': False}}
+        if token_path is None:
+            return {'outcome': 'inconclusive', 'error': 'missing-token', 'usage': {}, 'prompt': {'ok': False}}
+        try:
+            token_payload = json.loads(token_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {'outcome': 'inconclusive', 'error': 'invalid-token', 'usage': {}, 'prompt': {'ok': False}}
+
+        if precomputed_usage is not None:
+            usage_info = precomputed_usage
+            prompt_res, _ = run_isolated_prompt_probe(token_payload, self.agy_bin, timeout=timeout)
+        else:
+            with ThreadPoolExecutor(max_workers=2) as pool_exec:
+                f_usage = pool_exec.submit(run_isolated_usage_probe, token_payload, self.agy_bin, timeout)
+                f_prompt = pool_exec.submit(run_isolated_prompt_probe, token_payload, self.agy_bin, timeout)
+                usage_info, _ = f_usage.result()
+                prompt_res, _ = f_prompt.result()
+
+        with file_lock(self.root / 'pool.lock', deadline=time.monotonic() + 5.0):
+            locked = PoolState(self.root, self.agy_bin)
+            target = next((a for a in locked.accounts if a['id'] == acct_id), None)
+            if target is None:
+                return {'outcome': 'inconclusive', 'error': 'account-removed', 'usage': usage_info, 'prompt': prompt_res}
+            if int(target.get('epoch', 0)) != expected_epoch:
+                return {'outcome': 'inconclusive', 'error': 'epoch-changed', 'usage': usage_info, 'prompt': prompt_res}
+
+            if usage_info:
+                locked.save_quota_result(acct_id, usage_info)
+            saved_usage = locked.get_quota(acct_id) or usage_info
+
+            restriction = prompt_res.get('restriction')
+            if restriction in RESTRICTED_EXCLUDED_REASONS:
+                locked.quarantine_account(
+                    acct_id,
+                    restriction,
+                    app_data_dir=app_data_dir,
+                    expected_epoch=expected_epoch,
+                )
+                return {
+                    'outcome': 'still-restricted',
+                    'restriction': restriction,
+                    'usage': saved_usage,
+                    'prompt': prompt_res,
+                }
+
+            with locked.db() as db:
+                cd_row = db.execute('SELECT until, reason FROM accounts WHERE id = ?', (acct_id,)).fetchone()
+            cd_reason = cd_row[1] if cd_row else ''
+            was_restricted = (
+                not target.get('enabled', True)
+                or target.get('excludedReason') in RESTRICTED_EXCLUDED_REASONS
+                or bool(target.get('needs_live_verify'))
+                or cd_reason == 'verification-required'
+            )
+
+            if prompt_res.get('ok') and usage_info.get('ok'):
+                if unlock_if_ok and was_restricted:
+                    target['enabled'] = True
+                    target.pop('excludedReason', None)
+                    target.pop('needs_live_verify', None)
+                    target['epoch'] = int(target.get('epoch', 0)) + 1
+                    save_accounts(locked.accounts, locked.root)
+                    locked.clear_cooldown(acct_id)
+                    locked.reset_consecutive_errors(acct_id)
+                    locked.bump_selection_revision()
+                    locked.record_event(acct_id, 'pool:ban-released', 'verified-live-prompt')
+                    if locked.active_id() is None:
+                        promoted = locked.select_account(app_data_dir=app_data_dir, refresh_usage=False)
+                        sync_all_t3_display_tokens(locked.accounts, promoted, locked.root)
+                    return {'outcome': 'released', 'usage': saved_usage, 'prompt': prompt_res}
+                return {'outcome': 'ok', 'usage': saved_usage, 'prompt': prompt_res}
+
+            err = prompt_res.get('error') or usage_info.get('last_error') or 'unknown'
+            return {'outcome': 'inconclusive', 'error': err, 'usage': saved_usage, 'prompt': prompt_res}
 
 
 def _rpc_id_key(msg_id) -> tuple[str, str | int] | None:
@@ -2181,20 +2355,157 @@ def cmd_use(root: Path, agy_bin: Path | None, selector: str) -> int:
     return 0
 
 
-def cmd_enable(root: Path, agy_bin: Path | None, selector: str) -> int:
+def _account_needs_ban_probe(acct: dict, cooldown_reason: str = '', force_live: bool = False) -> bool:
+    if force_live:
+        return True
+    if not acct.get('enabled', True) and acct.get('excludedReason') in RESTRICTED_EXCLUDED_REASONS:
+        return True
+    if acct.get('needs_live_verify'):
+        return True
+    return cooldown_reason == 'verification-required'
+
+
+def cmd_check(root: Path, agy_bin: Path | None, args: list[str] | None = None) -> int:
+    raw_args = list(args or [])
+    banned_only = False
+    force_live = False
+    selectors: list[str] = []
+    for arg in raw_args:
+        if arg == '--banned':
+            banned_only = True
+        elif arg == '--live':
+            force_live = True
+        elif arg.startswith('-'):
+            raise SystemExit('Usage: agy-pool check [index|email|id] [--banned|--live]')
+        else:
+            selectors.append(arg)
+    if len(selectors) > 1 or (banned_only and selectors):
+        raise SystemExit('Usage: agy-pool check [index|email|id] [--banned|--live]')
+
+    state = PoolState(root, agy_bin)
+    with state.db() as db:
+        cooldowns = {r[0]: (r[1], r[2]) for r in db.execute('SELECT id, until, reason FROM accounts')}
+
+    indexed = list(enumerate(state.accounts, 1))
+    if selectors:
+        match = _resolve_account_selector(state.accounts, selectors[0])
+        if match is None:
+            raise SystemExit(f'Account not found: {selectors[0]}')
+        targets = [(i, a) for i, a in indexed if a['id'] == match['id']]
+    elif banned_only:
+        targets = [
+            (i, a) for i, a in indexed
+            if _account_needs_ban_probe(a, cooldowns.get(a['id'], (0.0, ''))[1], force_live=False)
+        ]
+        if not targets:
+            print('No banned or restricted accounts found.')
+            return 0
+    else:
+        targets = indexed
+
+    ban_targets: list[dict] = []
+    usage_targets: list[dict] = []
+    for _i, acct in targets:
+        cd_reason = cooldowns.get(acct['id'], (0.0, ''))[1]
+        if _account_needs_ban_probe(acct, cd_reason, force_live=force_live):
+            ban_targets.append(acct)
+        elif acct.get('enabled', True):
+            usage_targets.append(acct)
+
+    if usage_targets:
+        state.probe_accounts_parallel(usage_targets, force=True, total_budget=CLI_PROBE_TIMEOUT, per_probe_timeout=CLI_PROBE_TIMEOUT)
+
+    ban_results: dict[str, dict] = {}
+    if ban_targets:
+        with ThreadPoolExecutor(max_workers=min(3, len(ban_targets))) as pool_exec:
+            futs = {
+                pool_exec.submit(state.verify_restricted_account, acct, 'antigravity-acp', CLI_PROBE_TIMEOUT, True): acct['id']
+                for acct in ban_targets
+            }
+            for fut, acct_id in futs.items():
+                try:
+                    ban_results[acct_id] = fut.result()
+                except Exception as exc:
+                    ban_results[acct_id] = {'outcome': 'inconclusive', 'error': str(exc), 'usage': {}}
+
+    refreshed_state = PoolState(root, agy_bin)
+    for index, orig_acct in targets:
+        acct = next((a for a in refreshed_state.accounts if a['id'] == orig_acct['id']), orig_acct)
+        email = acct.get('email', acct['id'])
+        if acct['id'] in ban_results:
+            res = ban_results[acct['id']]
+            u = res.get('usage') or {}
+            q_str = f"[5h: {format_pct(u.get('five_hour'))}, weekly: {format_pct(u.get('weekly'))}]"
+            outcome = res.get('outcome')
+            if outcome == 'released':
+                print(f'Account {index} — {email}: ban released! verified via agy usage + live prompt {q_str}')
+            elif outcome == 'ok':
+                print(f'Account {index} — {email}: verified via agy usage + live prompt {q_str}')
+            elif outcome == 'still-restricted':
+                usage_part = f'; usage showed {q_str}' if u.get('last_ok_at') else ''
+                print(f"Account {index} — {email}: still banned ({res.get('restriction')}{usage_part})")
+            else:
+                suffix = '; keeping excluded' if not acct.get('enabled', True) else ''
+                print(f"Account {index} — {email}: ban check inconclusive ({res.get('error') or 'unknown'}{suffix})")
+            continue
+
+        if not acct.get('enabled', True):
+            reason = acct.get('excludedReason') or 'restricted'
+            print(f'Account {index} — {email}: excluded ({reason})')
+            continue
+
+        info = refreshed_state.get_quota(acct['id']) or {}
+        if not info.get('last_error') and info.get('last_ok_at'):
+            print(f"Account {index} — {email}: verified via agy usage [5h: {format_pct(info.get('five_hour'))}, weekly: {format_pct(info.get('weekly'))}]")
+        else:
+            print(f"Account {index} — {email}: check failed ({info.get('last_error') or 'unknown'})")
+    return 0
+
+
+def cmd_enable(root: Path, agy_bin: Path | None, selector: str, force: bool = False) -> int:
+    state = PoolState(root, agy_bin)
+    chosen = _resolve_account_selector(state.accounts, selector)
+    if chosen is None:
+        raise SystemExit(f'Account not found: {selector}')
+    with state.db() as db:
+        cd_row = db.execute('SELECT reason FROM accounts WHERE id = ?', (chosen['id'],)).fetchone()
+    cd_reason = cd_row[0] if cd_row else ''
+    label = chosen.get('email', chosen['id'])
+
+    if not force and _account_needs_ban_probe(chosen, cd_reason, force_live=False):
+        res = state.verify_restricted_account(chosen, timeout=CLI_PROBE_TIMEOUT, unlock_if_ok=True)
+        u = res.get('usage') or {}
+        q_str = f"[5h: {format_pct(u.get('five_hour'))}, weekly: {format_pct(u.get('weekly'))}]"
+        if res.get('outcome') == 'still-restricted':
+            usage_part = f'; usage showed {q_str}' if u.get('last_ok_at') else ''
+            print(f"Account {label} is still restricted ({res.get('restriction')}{usage_part}). Keeping excluded.")
+            return 1
+        if res.get('outcome') not in ('released', 'ok'):
+            print(f"Live verification failed for {label} ({res.get('error') or 'unknown'}). Keeping excluded (use --force to bypass).")
+            return 1
+        print(f'Ban released! Re-enabled {label} and verified via agy usage + live prompt {q_str}.')
+        return 0
+
     with file_lock(root / 'pool.lock'):
-        state = PoolState(root, agy_bin)
-        chosen = _resolve_account_selector(state.accounts, selector)
-        if chosen is None:
+        locked = PoolState(root, agy_bin)
+        target = _resolve_account_selector(locked.accounts, selector)
+        if target is None:
             raise SystemExit(f'Account not found: {selector}')
-        chosen['enabled'] = True
-        chosen.pop('excludedReason', None)
-        chosen['epoch'] = int(chosen.get('epoch', 0)) + 1
-        save_accounts(state.accounts, state.root)
-        state.invalidate_account_state(chosen['id'])
-        state.bump_selection_revision()
-        state.record_event(chosen['id'], 'pool:enable', 'enabled')
-        label = chosen.get('email', chosen['id'])
+        with locked.db() as db:
+            cd_row = db.execute('SELECT reason FROM accounts WHERE id = ?', (target['id'],)).fetchone()
+        cd_reason = cd_row[0] if cd_row else ''
+        prev_reason = target.pop('excludedReason', None)
+        target['enabled'] = True
+        if force and (prev_reason in RESTRICTED_EXCLUDED_REASONS or cd_reason == 'verification-required'):
+            target['needs_live_verify'] = True
+        else:
+            target.pop('needs_live_verify', None)
+        target['epoch'] = int(target.get('epoch', 0)) + 1
+        save_accounts(locked.accounts, locked.root)
+        locked.invalidate_account_state(target['id'])
+        locked.bump_selection_revision()
+        locked.record_event(target['id'], 'pool:enable', 'enabled-forced' if force else 'enabled')
+        label = target.get('email', target['id'])
         print(f'Re-enabled {label} (quota cache cleared; run `agy-pool check` to verify).')
     return 0
 
@@ -2204,15 +2515,15 @@ HELP_TEXT = """Usage: agy-pool <command> [args]
 Manage enrolled Google accounts for the native Antigravity (`agy`) pool.
 
 Commands:
-  status [--cached]           Show account status and 5h/weekly quota (--cached skips live probes)
-  check                       Force live `agy usage --json` verification for every enabled account
-  refresh                     Alias for `status`
-  add                         Enroll a new Google account via `agy acp --login`
-  use <index|email|id>        Set the active account for the next new session
-  enable <index|email|id>     Re-enable an excluded account after appeal and clear stale quota cache
-  remove <index|email|id>...  Remove one or more accounts (alias: `rm`)
-  remove --all                Remove all enrolled accounts
-  help, -h, --help            Show this help message
+  status [--cached]               Show account status and 5h/weekly quota (--cached skips live probes)
+  check [acct] [--banned|--live]  Verify enabled accounts via usage; live-test (`hi`) banned/restricted accounts
+  refresh                         Alias for `status`
+  add                             Enroll a new Google account via `agy acp --login`
+  use <index|email|id>            Set the active account for the next new session
+  enable <index|email|id> [--force]  Verify ban release via usage + live prompt (`hi`) before re-enabling
+  remove <index|email|id>...      Remove one or more accounts (alias: `rm`)
+  remove --all                    Remove all enrolled accounts
+  help, -h, --help                Show this help message
 
 Environment:
   AGY_POOL_ROOT               Pool data directory (default: ~/.local/share/t3-antigravity-pool)
@@ -2232,33 +2543,22 @@ def main() -> int:
             return 0
         if args == ['add']:
             return cmd_add(ROOT)
-        if args in (['status'], ['status', '--cached'], ['check'], ['refresh']):
+        if args in (['status'], ['status', '--cached'], ['refresh']):
             state = PoolState(ROOT)
-            if args == ['check']:
-                enabled = [a for a in state.accounts if a.get('enabled', True)]
-                state.probe_accounts_parallel(enabled, force=True, total_budget=CLI_PROBE_TIMEOUT, per_probe_timeout=CLI_PROBE_TIMEOUT)
-                for index, account in enumerate(state.accounts, 1):
-                    email = account.get('email', account['id'])
-                    if not account.get('enabled', True):
-                        reason = account.get('excludedReason') or 'restricted'
-                        print(f'Account {index} — {email}: excluded ({reason})')
-                        continue
-                    info = state.get_quota(account['id']) or {}
-                    if not info.get('last_error') and info.get('last_ok_at'):
-                        print(f"Account {index} — {email}: verified via agy usage [5h: {format_pct(info.get('five_hour'))}, weekly: {format_pct(info.get('weekly'))}]")
-                    else:
-                        print(f"Account {index} — {email}: check failed ({info.get('last_error') or 'unknown'})")
-                return 0
             cmd_status(state, refresh=(args != ['status', '--cached']))
             return 0
+        if args[0] == 'check':
+            return cmd_check(ROOT, None, args[1:])
         if args[0] == 'use':
             if len(args) != 2:
                 raise SystemExit('Usage: agy-pool use <index|email|id>')
             return cmd_use(ROOT, None, args[1])
         if args[0] == 'enable':
-            if len(args) != 2:
-                raise SystemExit('Usage: agy-pool enable <index|email|id>')
-            return cmd_enable(ROOT, None, args[1])
+            force = '--force' in args[1:]
+            pos = [a for a in args[1:] if a != '--force']
+            if len(pos) != 1 or any(a.startswith('-') for a in pos):
+                raise SystemExit('Usage: agy-pool enable <index|email|id> [--force]')
+            return cmd_enable(ROOT, None, pos[0], force=force)
         if args[0] in ('remove', 'rm'):
             return cmd_remove(ROOT, None, args[1:])
         if args[0] != 'acp':
