@@ -11,9 +11,9 @@ Route `agy acp` sessions (including Gemini 4 Hydrogen and other Antigravity mode
 Adding multiple Antigravity provider instances in T3 Code duplicates models across the model picker and subagent configuration. **t3-antigravity-pool** keeps a single `Antigravity` provider configured in T3 Code and manages quota across enrolled accounts behind the scenes:
 
 - **Single provider in T3 Code:** No duplicate provider instances or model-picker bloat.
-- **Cache-first fast startup:** Launches `agy acp` immediately from cached quota in `state.sqlite` (typically `< 50 ms` wrapper overhead) without blocking new threads on `agy usage --json`, while `AcpSupervisor` refreshes stale readings in the background between turns. Set `AGY_POOL_BLOCKING_LAUNCH_PROBE=1` to force synchronous pre-launch probing.
+- **Fresh quota at launch:** Every ACP launch runs live quota probes in parallel. The pool retains prior readings for diagnostics and keeps cooldowns and restrictions across launches.
 - **Proactive 10% reserve & quarantine protection:** Automatically rotates away from accounts once remaining 5-hour or weekly quota drops below `10%` (`AGY_POOL_MIN_REMAINING=0.10`), and automatically quarantines (`upstream-tos-disabled`) or cools down (`verification-required`) accounts upon verified provider-authored error provenance—never false-triggering on quoted chat text.
-- **Sticky active selection & manual pinning:** Keeps your active healthy account sticky across single transient probe hiccups (`timeout` / `usage-failed`) via `consecutive_errors` grace, and honours manual `agy-pool use` switches across T3 bindings and cached launches via `selection_revision`.
+- **Sticky active selection and manual choice:** Keeps the active account while a fresh probe confirms it is healthy. `agy-pool use` updates the preferred account across T3 bindings, subject to the next live quota check.
 - **Zero proxy hacks:** No MITM HTTP proxy, custom endpoint patching, or token-forwarding glue—the official `agy` binary handles all upstream calls directly.
 
 ---
@@ -23,11 +23,11 @@ Adding multiple Antigravity provider instances in T3 Code duplicates models acro
 `t3-antigravity-pool` wraps the official `agy` binary via `~/.local/share/t3-antigravity-pool/agy` (`AGY_POOL_MODE=route`):
 
 1. **Parallel, shared-deadline quota probing:** When T3 Code launches `agy acp`, the router runs `agy usage --json` probes in parallel inside isolated temporary `HOME` directories with per-account file locks (`fcntl.flock`) and a shared launch budget. Successful readings (`last_ok_at`) and transient errors (`last_error`) are tracked separately so temporary timeouts never erase prior good quota data or clear active cooldowns.
-2. **Tiered account selection:** Picks the highest-tier eligible account (verified healthy accounts above the 10% reserve first, keeping the active account sticky while healthy, and falling back cleanly when probes time out).
+2. **Live account selection:** Each ACP launch and full live status check requires a successful quota reading from the current check. A timeout leaves the last good reading available for diagnostics but excludes that account from this selection. If no account passes at launch, startup reports the failure. Healthy active accounts stay selected and the 10% reserve governs replacement priority.
 3. **Isolated native profile launch:** Rewrites `--gemini-dir` (and `GEMINI_HOME`) to the selected account's profile directory (`~/.local/share/t3-antigravity-pool/profiles/<id>`), syncs T3's display token, and symlinks shared T3 workspace state (`brain/`, `conversations/`, `mcp/`, `builtin/`, `antigravity-cli/skills`, `GEMINI.md`, `AGENTS.md`, and `config`) back to your primary T3 profile so memory, conversations, rules, and skills stay unified while credentials remain isolated.
 4. **Idle-boundary ACP stdio supervisor (`AGY_POOL_AUTO_RETIRE=1`):** When enabled, the supervisor forwards raw JSON-RPC frames untouched over binary non-blocking I/O (`selectors`):
    - Never interrupts mid-turn, mid-frame, or while client requests, agent permission/RPC calls, or tool calls are active.
-   - Checks quota in the background between settled turns (with debouncing, using cached healthy replacements first or probing sequentially so remaining accounts aren't woken unnecessarily).
+   - Checks current quota in the background between settled turns, with debouncing. When a replacement is needed, it probes eligible accounts in parallel and picks from fresh results.
    - Inspects provider-authored turn errors (JSON-RPC error payloads and `conversations/<id>.db` error rows) to automatically quarantine ToS-disabled accounts (`enabled=false`, rotated away even without a replacement) or cool down verification-required accounts, fenced by account `epoch`.
    - If the active account drops below the reserve threshold and a healthier replacement exists, updates the active account and T3's display token, then exits cleanly once T3 is verified idle (`AGY_POOL_SETTLE_SECONDS`). On the next prompt, T3 Code relaunches `agy acp` on the healthier account and resumes the conversation via `session/load`.
    - Set `AGY_POOL_AUTO_RETIRE=0` to disable supervision and `execv` `agy` directly.
@@ -78,6 +78,12 @@ active account, promotes the best eligible replacement if needed, and clears
 the active selection when every account is unusable. The active marker and T3
 display token reflect the selection for the next ACP launch. An ACP process
 already serving a conversation keeps its credentials until it exits or retires.
+
+A live check runs quota probes and restricted-account verification concurrently.
+Known restrictions are verified through the native CLI. New restrictions are
+detected from provider errors during an ACP turn or an explicit
+`status <account> --live` check. Routine usage probes do not send prompts to
+healthy accounts.
 
 `--cached` only displays local state. Scoped checks refresh the requested
 accounts and can quarantine or restore them when live verification confirms a
@@ -155,22 +161,20 @@ Edit your T3 Code `settings.json` and expand `~` to your absolute home directory
 | `AGY_BIN` | Auto-detected (`agy` on `PATH` or `~/.local/bin/agy`) | Path to the real official `agy` binary. |
 | `AGY_POOL_ROOT` | `~/.local/share/t3-antigravity-pool` | Directory storing `accounts.json`, `state.sqlite`, locks, and isolated profiles. |
 | `AGY_POOL_MIN_REMAINING` | `0.10` | Minimum remaining quota fraction (`0.10` = 10%) before an active account rotates to a healthier one. |
-| `AGY_POOL_USAGE_TTL` | `300` | Seconds to cache successful `agy usage --json` probe results. |
-| `AGY_POOL_FAILURE_TTL` | `30` | Seconds to cache transient probe errors before retrying. |
-| `AGY_POOL_LAUNCH_PROBE_TIMEOUT` | `8` | Per-account timeout (seconds) when probing usage during ACP session launch. |
-| `AGY_POOL_LAUNCH_BUDGET` | `12` | Total shared time budget (seconds) across parallel probes during ACP session launch. |
-| `AGY_POOL_CLI_PROBE_TIMEOUT` | `30` | Timeout and shared budget (seconds) for manual `agy-pool status` (`check`) probes. |
+| `AGY_POOL_LAUNCH_PROBE_TIMEOUT` | `20` | Per-account timeout (seconds) when probing usage during ACP session launch. |
+| `AGY_POOL_LAUNCH_BUDGET` | `25` | Total shared time budget (seconds) across parallel probes during ACP session launch. |
+| `AGY_POOL_CLI_PROBE_TIMEOUT` | `45` | Per-probe timeout (seconds) for manual checks. |
+| `AGY_POOL_PROBE_WORKERS` | `8` | Concurrent accounts per probe batch, from 1 to 32. Each restricted-account verification can run two native CLI processes. |
 | `AGY_POOL_AUTO_RETIRE` | `1` | Enable (`1`) or disable (`0`) the idle-boundary ACP stdio supervisor for automatic turn-boundary rotation. |
 | `AGY_POOL_RETIRE_DEBOUNCE` | `120` | Minimum seconds between routine background quota checks after settled turns. |
 | `AGY_POOL_EXPEDITED_MIN_INTERVAL` | `20` | Minimum shared seconds between expedited post-error background probes. |
 | `AGY_POOL_SETTLE_SECONDS` | `1.5` | Quiet idle period (seconds) with no pending RPCs, tools, or buffered stdio before retiring a session. |
-| `AGY_POOL_BLOCKING_LAUNCH_PROBE` | `0` | Set to `1` to force synchronous `agy usage --json` probing before starting `agy acp` instead of cache-first fast startup. |
 
 ---
 
 ## Running Tests
 
-The isolated test suite (`21` tests) uses temporary directories and a mock `agy` binary—covering the 10% reserve rules, parallel shared-deadline probing, sequential replacement probing, stale-replacement probe budgets, cache-first fast startup, transient-error grace and manual `use` stickiness, provider-authored ToS quarantine (`step_payload` inspection, ignoring `gen_metadata` / quoted chat text, `enable` verification, and `epoch` fencing), targeted ban-release verification (`check` / `check --banned` / `check <acct> --live`), legacy cache migration and error preservation, idle-boundary retirement, outliving tool/RPC protection, mid-settle abort on new prompts, T3 binding safety, `AGY_POOL_MODE` / `SSH_CONNECTION` isolation, `agy-pool add` file-storage enrollment, CLI help, and safe account removal—without touching live credentials or network endpoints:
+The isolated tests use temporary directories and a mock `agy` binary. They cover fresh quota selection, parallel launch and replacement probes, restricted-account verification, idle ACP retirement, T3 profile isolation, and preservation of prior readings for diagnostics.
 
 ```sh
 python3 test_pool.py -v
