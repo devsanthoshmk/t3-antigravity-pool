@@ -2082,42 +2082,152 @@ def format_pct(fraction: float | None) -> str:
     return f'{fraction * 100:.1f}%'
 
 
-def cmd_status(state: PoolState, refresh: bool = True) -> None:
-    if refresh:
-        enabled = [a for a in state.accounts if a.get('enabled', True)]
-        state.probe_accounts_parallel(enabled, force=True, total_budget=CLI_PROBE_TIMEOUT, per_probe_timeout=CLI_PROBE_TIMEOUT)
+def _print_account_status_line(
+    index: int,
+    acct: dict,
+    active_id: str | None,
+    info: dict,
+    cooldown: tuple[float, str],
+    now: float,
+    state: PoolState,
+    ban_res: dict | None = None,
+) -> None:
+    email = acct.get('email') or acct['id']
+    marker = ' (active)' if acct['id'] == active_id else ''
+    if ban_res is not None:
+        u = ban_res.get('usage') or {}
+        q_str = f"[5h: {format_pct(u.get('five_hour'))}, weekly: {format_pct(u.get('weekly'))}]"
+        outcome = ban_res.get('outcome')
+        if outcome == 'released':
+            below = ' (below reserve)' if state.is_account_below_reserve(u, now) else ''
+            print(f'Account {index} — {email}{marker}: ban released! eligible{below} {q_str}')
+        elif outcome == 'ok':
+            below = ' (below reserve)' if state.is_account_below_reserve(u, now) else ''
+            print(f'Account {index} — {email}{marker}: eligible{below} (live-verified) {q_str}')
+        elif outcome == 'still-restricted':
+            usage_part = f'; usage showed {q_str}' if u.get('last_ok_at') else ''
+            print(f"Account {index} — {email}{marker}: still banned ({ban_res.get('restriction')}{usage_part})")
+        else:
+            suffix = '; keeping excluded' if not acct.get('enabled', True) else ''
+            print(f"Account {index} — {email}{marker}: ban check inconclusive ({ban_res.get('error') or 'unknown'}{suffix})")
+        return
 
-    now = time.time()
+    if not acct.get('enabled', True):
+        reason = acct.get('excludedReason') or 'account restricted or disabled'
+        print(f'Account {index} — {email}{marker}: excluded ({reason})')
+        return
+
+    until, reason = cooldown
+    has_ok = bool(info.get('last_ok_at'))
+    err = info.get('last_error', '')
+    q5 = format_pct(info.get('five_hour'))
+    qw = format_pct(info.get('weekly'))
+
+    if until > now:
+        wait_s = max(1, int(until - now))
+        suffix = f' [5h: {q5}, weekly: {qw}]' if has_ok else ''
+        print(f'Account {index} — {email}{marker}: cooldown ({reason}, retry in {wait_s}s){suffix}')
+    elif has_ok and not err:
+        below = ' (below reserve)' if state.is_account_below_reserve(info, now) else ''
+        print(f'Account {index} — {email}{marker}: eligible{below} [5h: {q5}, weekly: {qw}]')
+    elif has_ok and err:
+        print(f'Account {index} — {email}{marker}: last good [5h: {q5}, weekly: {qw}] (latest probe: {err})')
+    else:
+        print(f'Account {index} — {email}{marker}: ready (quota probe: {err or "not checked"})')
+
+
+def cmd_status(root: Path, agy_bin: Path | None, args: list[str] | None = None) -> int:
+    raw_args = list(args or [])
+    cached_only = False
+    banned_only = False
+    force_live = False
+    selectors: list[str] = []
+    usage_msg = 'Usage: agy-pool status [index|email|id] [--cached|--banned|--live]'
+    for arg in raw_args:
+        if arg == '--cached':
+            cached_only = True
+        elif arg == '--banned':
+            banned_only = True
+        elif arg == '--live':
+            force_live = True
+        elif arg.startswith('-'):
+            raise SystemExit(usage_msg)
+        else:
+            selectors.append(arg)
+    if len(selectors) > 1:
+        raise SystemExit(usage_msg)
+    if cached_only and (banned_only or force_live):
+        raise SystemExit('Cannot combine --cached with --banned or --live.')
+    if banned_only and selectors:
+        raise SystemExit('Cannot combine --banned with an account selector.')
+
+    state = PoolState(root, agy_bin)
     with state.db() as db:
         cooldowns = {r[0]: (r[1], r[2]) for r in db.execute('SELECT id, until, reason FROM accounts')}
-    active = state.active_id()
 
-    for index, account in enumerate(state.accounts, 1):
-        email = account.get('email', 'email unavailable')
-        marker = ' (active)' if account['id'] == active else ''
-        if not account.get('enabled', True):
-            reason = account.get('excludedReason') or 'account restricted or disabled'
-            print(f'Account {index} — {email}{marker}: excluded ({reason})')
-            continue
+    indexed = list(enumerate(state.accounts, 1))
+    if selectors:
+        match = _resolve_account_selector(state.accounts, selectors[0])
+        if match is None:
+            raise SystemExit(f'Account not found: {selectors[0]}')
+        targets = [(i, a) for i, a in indexed if a['id'] == match['id']]
+    elif banned_only:
+        targets = [
+            (i, a) for i, a in indexed
+            if _account_needs_ban_probe(a, cooldowns.get(a['id'], (0.0, ''))[1], force_live=False)
+        ]
+        if not targets:
+            print('No banned or restricted accounts found.')
+            return 0
+    else:
+        targets = indexed
 
-        info = state.get_quota(account['id']) or {}
-        until, reason = cooldowns.get(account['id'], (0.0, ''))
-        has_ok = bool(info.get('last_ok_at'))
-        err = info.get('last_error', '')
-        q5 = format_pct(info.get('five_hour'))
-        qw = format_pct(info.get('weekly'))
+    ban_results: dict[str, dict] = {}
+    if not cached_only:
+        ban_targets: list[dict] = []
+        usage_targets: list[dict] = []
+        for _i, acct in targets:
+            cd_reason = cooldowns.get(acct['id'], (0.0, ''))[1]
+            if _account_needs_ban_probe(acct, cd_reason, force_live=force_live):
+                ban_targets.append(acct)
+            elif acct.get('enabled', True):
+                usage_targets.append(acct)
 
-        if until > now:
-            wait_s = max(1, int(until - now))
-            suffix = f' [5h: {q5}, weekly: {qw}]' if has_ok else ''
-            print(f'Account {index} — {email}{marker}: cooldown ({reason}, retry in {wait_s}s){suffix}')
-        elif has_ok and not err:
-            below = ' (below reserve)' if state.is_account_below_reserve(info, now) else ''
-            print(f'Account {index} — {email}{marker}: eligible{below} [5h: {q5}, weekly: {qw}]')
-        elif has_ok and err:
-            print(f'Account {index} — {email}{marker}: last good [5h: {q5}, weekly: {qw}] (latest probe: {err})')
-        else:
-            print(f'Account {index} — {email}{marker}: ready (quota probe: {err or "not checked"})')
+        if usage_targets:
+            state.probe_accounts_parallel(usage_targets, force=True, total_budget=CLI_PROBE_TIMEOUT, per_probe_timeout=CLI_PROBE_TIMEOUT)
+
+        if ban_targets:
+            with ThreadPoolExecutor(max_workers=min(3, len(ban_targets))) as pool_exec:
+                futs = {
+                    pool_exec.submit(state.verify_restricted_account, acct, 'antigravity-acp', CLI_PROBE_TIMEOUT, True): acct['id']
+                    for acct in ban_targets
+                }
+                for fut, acct_id in futs.items():
+                    try:
+                        ban_results[acct_id] = fut.result()
+                    except Exception as exc:
+                        ban_results[acct_id] = {'outcome': 'inconclusive', 'error': str(exc), 'usage': {}}
+
+    refreshed_state = PoolState(root, agy_bin) if not cached_only else state
+    with refreshed_state.db() as db:
+        refreshed_cooldowns = {r[0]: (r[1], r[2]) for r in db.execute('SELECT id, until, reason FROM accounts')}
+    active = refreshed_state.active_id()
+    now = time.time()
+
+    for index, orig_acct in targets:
+        acct = next((a for a in refreshed_state.accounts if a['id'] == orig_acct['id']), orig_acct)
+        info = refreshed_state.get_quota(acct['id']) or {}
+        _print_account_status_line(
+            index,
+            acct,
+            active,
+            info,
+            refreshed_cooldowns.get(acct['id'], (0.0, '')),
+            now,
+            refreshed_state,
+            ban_res=ban_results.get(acct['id']),
+        )
+    return 0
 
 
 def cmd_add(root: Path = ROOT, agy_bin: Path | None = None) -> int:
@@ -2365,103 +2475,6 @@ def _account_needs_ban_probe(acct: dict, cooldown_reason: str = '', force_live: 
     return cooldown_reason == 'verification-required'
 
 
-def cmd_check(root: Path, agy_bin: Path | None, args: list[str] | None = None) -> int:
-    raw_args = list(args or [])
-    banned_only = False
-    force_live = False
-    selectors: list[str] = []
-    for arg in raw_args:
-        if arg == '--banned':
-            banned_only = True
-        elif arg == '--live':
-            force_live = True
-        elif arg.startswith('-'):
-            raise SystemExit('Usage: agy-pool check [index|email|id] [--banned|--live]')
-        else:
-            selectors.append(arg)
-    if len(selectors) > 1 or (banned_only and selectors):
-        raise SystemExit('Usage: agy-pool check [index|email|id] [--banned|--live]')
-
-    state = PoolState(root, agy_bin)
-    with state.db() as db:
-        cooldowns = {r[0]: (r[1], r[2]) for r in db.execute('SELECT id, until, reason FROM accounts')}
-
-    indexed = list(enumerate(state.accounts, 1))
-    if selectors:
-        match = _resolve_account_selector(state.accounts, selectors[0])
-        if match is None:
-            raise SystemExit(f'Account not found: {selectors[0]}')
-        targets = [(i, a) for i, a in indexed if a['id'] == match['id']]
-    elif banned_only:
-        targets = [
-            (i, a) for i, a in indexed
-            if _account_needs_ban_probe(a, cooldowns.get(a['id'], (0.0, ''))[1], force_live=False)
-        ]
-        if not targets:
-            print('No banned or restricted accounts found.')
-            return 0
-    else:
-        targets = indexed
-
-    ban_targets: list[dict] = []
-    usage_targets: list[dict] = []
-    for _i, acct in targets:
-        cd_reason = cooldowns.get(acct['id'], (0.0, ''))[1]
-        if _account_needs_ban_probe(acct, cd_reason, force_live=force_live):
-            ban_targets.append(acct)
-        elif acct.get('enabled', True):
-            usage_targets.append(acct)
-
-    if usage_targets:
-        state.probe_accounts_parallel(usage_targets, force=True, total_budget=CLI_PROBE_TIMEOUT, per_probe_timeout=CLI_PROBE_TIMEOUT)
-
-    ban_results: dict[str, dict] = {}
-    if ban_targets:
-        with ThreadPoolExecutor(max_workers=min(3, len(ban_targets))) as pool_exec:
-            futs = {
-                pool_exec.submit(state.verify_restricted_account, acct, 'antigravity-acp', CLI_PROBE_TIMEOUT, True): acct['id']
-                for acct in ban_targets
-            }
-            for fut, acct_id in futs.items():
-                try:
-                    ban_results[acct_id] = fut.result()
-                except Exception as exc:
-                    ban_results[acct_id] = {'outcome': 'inconclusive', 'error': str(exc), 'usage': {}}
-
-    refreshed_state = PoolState(root, agy_bin)
-    for index, orig_acct in targets:
-        acct = next((a for a in refreshed_state.accounts if a['id'] == orig_acct['id']), orig_acct)
-        email = acct.get('email', acct['id'])
-        if acct['id'] in ban_results:
-            res = ban_results[acct['id']]
-            u = res.get('usage') or {}
-            q_str = f"[5h: {format_pct(u.get('five_hour'))}, weekly: {format_pct(u.get('weekly'))}]"
-            outcome = res.get('outcome')
-            if outcome == 'released':
-                print(f'Account {index} — {email}: ban released! verified via agy usage + live prompt {q_str}')
-            elif outcome == 'ok':
-                print(f'Account {index} — {email}: verified via agy usage + live prompt {q_str}')
-            elif outcome == 'still-restricted':
-                usage_part = f'; usage showed {q_str}' if u.get('last_ok_at') else ''
-                print(f"Account {index} — {email}: still banned ({res.get('restriction')}{usage_part})")
-            else:
-                suffix = '; keeping excluded' if not acct.get('enabled', True) else ''
-                print(f"Account {index} — {email}: ban check inconclusive ({res.get('error') or 'unknown'}{suffix})")
-            continue
-
-        if not acct.get('enabled', True):
-            reason = acct.get('excludedReason') or 'restricted'
-            print(f'Account {index} — {email}: excluded ({reason})')
-            continue
-
-        info = refreshed_state.get_quota(acct['id']) or {}
-        if not info.get('last_error') and info.get('last_ok_at'):
-            print(f"Account {index} — {email}: verified via agy usage [5h: {format_pct(info.get('five_hour'))}, weekly: {format_pct(info.get('weekly'))}]")
-        else:
-            print(f"Account {index} — {email}: check failed ({info.get('last_error') or 'unknown'})")
-    return 0
-
-
 def cmd_enable(root: Path, agy_bin: Path | None, selector: str, force: bool = False) -> int:
     state = PoolState(root, agy_bin)
     chosen = _resolve_account_selector(state.accounts, selector)
@@ -2506,7 +2519,7 @@ def cmd_enable(root: Path, agy_bin: Path | None, selector: str, force: bool = Fa
         locked.bump_selection_revision()
         locked.record_event(target['id'], 'pool:enable', 'enabled-forced' if force else 'enabled')
         label = target.get('email', target['id'])
-        print(f'Re-enabled {label} (quota cache cleared; run `agy-pool check` to verify).')
+        print(f'Re-enabled {label} (quota cache cleared; run `agy-pool status` to verify).')
     return 0
 
 
@@ -2515,12 +2528,15 @@ HELP_TEXT = """Usage: agy-pool <command> [args]
 Manage enrolled Google accounts for the native Antigravity (`agy`) pool.
 
 Commands:
-  status [--cached]               Show account status and 5h/weekly quota (--cached skips live probes)
-  check [acct] [--banned|--live]  Verify enabled accounts via usage; live-test (`hi`) banned/restricted accounts
-  refresh                         Alias for `status`
+  status [acct] [--cached|--banned|--live]
+                                  Show & verify account status (alias: `check`)
+                                    --cached  Skip live probes (read cache)
+                                    --banned  Live-test (`hi`) only banned accounts
+                                    --live    Force `hi` + usage probe on target
   add                             Enroll a new Google account via `agy acp --login`
   use <index|email|id>            Set the active account for the next new session
-  enable <index|email|id> [--force]  Verify ban release via usage + live prompt (`hi`) before re-enabling
+  enable <index|email|id> [--force]
+                                  Verify ban release via usage + `hi` before re-enabling
   remove <index|email|id>...      Remove one or more accounts (alias: `rm`)
   remove --all                    Remove all enrolled accounts
   help, -h, --help                Show this help message
@@ -2543,12 +2559,8 @@ def main() -> int:
             return 0
         if args == ['add']:
             return cmd_add(ROOT)
-        if args in (['status'], ['status', '--cached'], ['refresh']):
-            state = PoolState(ROOT)
-            cmd_status(state, refresh=(args != ['status', '--cached']))
-            return 0
-        if args[0] == 'check':
-            return cmd_check(ROOT, None, args[1:])
+        if args[0] in ('status', 'check'):
+            return cmd_status(ROOT, None, args[1:])
         if args[0] == 'use':
             if len(args) != 2:
                 raise SystemExit('Usage: agy-pool use <index|email|id>')

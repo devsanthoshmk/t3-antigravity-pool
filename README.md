@@ -31,7 +31,7 @@ Adding multiple Antigravity provider instances in T3 Code duplicates models acro
    - Inspects provider-authored turn errors (JSON-RPC error payloads and `conversations/<id>.db` error rows) to automatically quarantine ToS-disabled accounts (`enabled=false`, rotated away even without a replacement) or cool down verification-required accounts, fenced by account `epoch`.
    - If the active account drops below the reserve threshold and a healthier replacement exists, updates the active account and T3's display token, then exits cleanly once T3 is verified idle (`AGY_POOL_SETTLE_SECONDS`). On the next prompt, T3 Code relaunches `agy acp` on the healthier account and resumes the conversation via `session/load`.
    - Set `AGY_POOL_AUTO_RETIRE=0` to disable supervision and `execv` `agy` directly.
-5. **Clean mode isolation & pass-through:** Non-routable commands (`agy --help`, `agy acp --login`, `agy usage`, etc.) pass straight through to `agy`. The `agy-pool` admin CLI explicitly unsets `AGY_POOL_MODE` so `agy-pool status`, `agy-pool check`, and `agy-pool use` work cleanly even when invoked from inside an active Antigravity session.
+5. **Clean mode isolation & pass-through:** Non-routable commands (`agy --help`, `agy acp --login`, `agy usage`, etc.) pass straight through to `agy`. The `agy-pool` admin CLI explicitly unsets `AGY_POOL_MODE` so `agy-pool status` (`check`) and `agy-pool use` work cleanly even when invoked from inside an active Antigravity session.
 
 ---
 
@@ -63,25 +63,16 @@ Enroll one or more Google accounts using the native `agy acp --login` flow:
 agy-pool add
 ```
 
-Check live 5-hour and weekly remaining quota across all enrolled accounts:
+Check & verify account status (`check` is an alias for `status`). Enabled accounts run `agy usage --json`; banned/restricted accounts (`upstream-tos-disabled`, `verification-required`, or `needs_live_verify`) automatically also run an isolated `agy -p hi` turn to verify whether an upstream ban has been released (auto-unlocking if confirmed):
 
 ```sh
-agy-pool status
+agy-pool status                   # Live usage check (+ `hi` probe on banned accounts only)
+agy-pool status --cached          # Instant cached view (no live probes)
+agy-pool status --banned          # Live-test (`usage` + `hi`) only banned/restricted accounts
+agy-pool status 4 --live          # Force usage + live `hi` check on a specific account
 ```
 
-Use cached quota without triggering fresh probes:
-
-```sh
-agy-pool status --cached
-```
-
-Force a fresh `agy usage --json` verification across enabled accounts—and automatically run an isolated `agy -p hi` live turn **only** on accounts previously flagged as banned/restricted (`upstream-tos-disabled`, `verification-required`, or `needs_live_verify`) to check whether an upstream ban has been released (auto-unlocking if confirmed):
-
-```sh
-agy-pool check
-agy-pool check --banned           # Check only banned/restricted accounts
-agy-pool check 4 --live           # Force usage + live `hi` check on a specific account
-```
+*(Every `status` flag works identically with `agy-pool check`.)*
 
 Manually pin a specific account as active for the next new session (by 1-based index, email, or account ID):
 
@@ -94,7 +85,7 @@ Re-enable an excluded account after resolving an upstream restriction/appeal (au
 
 ```sh
 agy-pool enable 4
-agy-pool enable 4 --force         # Bypass live check (marks account for check on next `agy-pool check`)
+agy-pool enable 4 --force         # Bypass live check (marks account for check on next `agy-pool status`)
 ```
 
 Remove enrolled accounts safely (deletes only that account's isolated credentials/cache while keeping shared T3 Code conversations intact):
@@ -157,7 +148,7 @@ Edit your T3 Code `settings.json` and expand `~` to your absolute home directory
 | `AGY_POOL_FAILURE_TTL` | `30` | Seconds to cache transient probe errors before retrying. |
 | `AGY_POOL_LAUNCH_PROBE_TIMEOUT` | `8` | Per-account timeout (seconds) when probing usage during ACP session launch. |
 | `AGY_POOL_LAUNCH_BUDGET` | `12` | Total shared time budget (seconds) across parallel probes during ACP session launch. |
-| `AGY_POOL_CLI_PROBE_TIMEOUT` | `30` | Timeout and shared budget (seconds) for manual `agy-pool status` / `agy-pool check` probes. |
+| `AGY_POOL_CLI_PROBE_TIMEOUT` | `30` | Timeout and shared budget (seconds) for manual `agy-pool status` (`check`) probes. |
 | `AGY_POOL_AUTO_RETIRE` | `1` | Enable (`1`) or disable (`0`) the idle-boundary ACP stdio supervisor for automatic turn-boundary rotation. |
 | `AGY_POOL_RETIRE_DEBOUNCE` | `120` | Minimum seconds between routine background quota checks after settled turns. |
 | `AGY_POOL_EXPEDITED_MIN_INTERVAL` | `20` | Minimum shared seconds between expedited post-error background probes. |

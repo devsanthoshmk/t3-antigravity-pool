@@ -996,8 +996,9 @@ class OptionBTests(unittest.TestCase):
             'two@example.com': {'5h': 0.70, 'weekly': 0.80},
             'three@example.com': {'5h': 1.0, 'weekly': 1.0, 'tos_banned': True},
         })
-        res1 = self.run_shim(['check'], extra_env={'FAKE_PROMPT_LOG': str(prompt_log)})
+        res1 = self.run_shim(['status'], extra_env={'FAKE_PROMPT_LOG': str(prompt_log)})
         self.assertEqual(res1.returncode, 0, res1.stderr)
+        self.assertIn('one@example.com: eligible [5h: 80.0%, weekly: 90.0%]', res1.stdout)
         self.assertIn('still banned (upstream-tos-disabled; usage showed [5h: 100.0%, weekly: 100.0%])', res1.stdout)
         self.assertIn('four@example.com: excluded (restricted)', res1.stdout)
 
@@ -1006,16 +1007,16 @@ class OptionBTests(unittest.TestCase):
         self.assertEqual(prompted, ['three@example.com'])
         self.assertFalse(pool.PoolState(self.root, self.fake_agy).accounts[2]['enabled'])
 
-        # Simulate upstream ban release and re-run `agy-pool check --banned`.
+        # Simulate upstream ban release and re-run `agy-pool status --banned` (and `check` alias works identically).
         prompt_log.unlink(missing_ok=True)
         self.set_modes({
             'one@example.com': {'5h': 0.80, 'weekly': 0.90},
             'two@example.com': {'5h': 0.70, 'weekly': 0.80},
             'three@example.com': {'5h': 1.0, 'weekly': 1.0},
         })
-        res2 = self.run_shim(['check', '--banned'], extra_env={'FAKE_PROMPT_LOG': str(prompt_log)})
+        res2 = self.run_shim(['status', '--banned'], extra_env={'FAKE_PROMPT_LOG': str(prompt_log)})
         self.assertEqual(res2.returncode, 0, res2.stderr)
-        self.assertIn('three@example.com: ban released! verified via agy usage + live prompt [5h: 100.0%, weekly: 100.0%]', res2.stdout)
+        self.assertIn('three@example.com (active): ban released! eligible [5h: 100.0%, weekly: 100.0%]', res2.stdout)
         self.assertNotIn('one@example.com', res2.stdout)
         prompted2 = prompt_log.read_text(encoding='utf-8').splitlines() if prompt_log.exists() else []
         self.assertEqual(prompted2, ['three@example.com'])
@@ -1049,9 +1050,9 @@ class OptionBTests(unittest.TestCase):
         self.assertTrue(acc3['enabled'])
         self.assertTrue(acc3.get('needs_live_verify'))
 
-        # Next `check 3` automatically runs `-p hi` because `needs_live_verify` is set, and re-quarantines if still banned!
+        # Next `status 3` automatically runs `-p hi` because `needs_live_verify` is set, and re-quarantines if still banned!
         self.set_modes({'three@example.com': {'5h': 1.0, 'weekly': 1.0, 'tos_banned': True}})
-        res_recheck = self.run_shim(['check', '3'])
+        res_recheck = self.run_shim(['status', '3'])
         self.assertEqual(res_recheck.returncode, 0)
         self.assertIn('still banned (upstream-tos-disabled', res_recheck.stdout)
         acc3_after = pool.PoolState(self.root, self.fake_agy).accounts[2]
@@ -1065,6 +1066,7 @@ class OptionBTests(unittest.TestCase):
             'one@example.com': {'5h': 0.80, 'weekly': 0.90},
             'three@example.com': {'5h': 1.0, 'weekly': 1.0, 'tos_banned': True},
         })
+        # `check` and `status` are unified aliases supporting the exact same arguments.
         res = self.run_shim(['check', '3', '--live'], extra_env={'FAKE_PROMPT_LOG': str(prompt_log)})
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn('three@example.com: still banned (upstream-tos-disabled', res.stdout)
@@ -1073,6 +1075,12 @@ class OptionBTests(unittest.TestCase):
         acc3 = pool.PoolState(self.root, self.fake_agy).accounts[2]
         self.assertFalse(acc3['enabled'])
         self.assertEqual(acc3.get('excludedReason'), 'upstream-tos-disabled')
+
+        # Conflicting flags fail cleanly.
+        bad1 = self.run_shim(['status', '--cached', '--banned'])
+        self.assertNotEqual(bad1.returncode, 0)
+        bad2 = self.run_shim(['status', '1', '--banned'])
+        self.assertNotEqual(bad2.returncode, 0)
 
 
 if __name__ == '__main__':
