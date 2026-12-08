@@ -468,6 +468,8 @@ def run_isolated_usage_probe(token_payload: dict, agy_bin: Path, timeout: float)
 
         env = {k: v for k, v in os.environ.items() if k != 'GEMINI_HOME'}
         env['HOME'] = str(usage_home)
+        env['USERPROFILE'] = str(usage_home)
+        env['SSH_CONNECTION'] = env.get('SSH_CONNECTION') or '127.0.0.1 0 127.0.0.1 0'
         env['AGY_CLI_DISABLE_AUTO_UPDATE'] = 'true'
         env['AGY_ACP_FORCE_FILE_STORAGE'] = '1'
 
@@ -1135,6 +1137,8 @@ class AcpSupervisor:
     def run(self) -> int:
         env = dict(os.environ, GEMINI_HOME=str(self.profile))
         env.pop('AGY_POOL_MODE', None)
+        env['SSH_CONNECTION'] = env.get('SSH_CONNECTION') or '127.0.0.1 0 127.0.0.1 0'
+        env['AGY_ACP_FORCE_FILE_STORAGE'] = '1'
         child = subprocess.Popen(
             [str(self.agy_bin), *self.args],
             env=env,
@@ -1390,6 +1394,8 @@ def run_acp(args: list[str], root: Path = ROOT, agy_bin: Path | None = None) -> 
     if not AUTO_RETIRE_DEFAULT:
         os.environ['GEMINI_HOME'] = str(profile)
         os.environ.pop('AGY_POOL_MODE', None)
+        os.environ['SSH_CONNECTION'] = os.environ.get('SSH_CONNECTION') or '127.0.0.1 0 127.0.0.1 0'
+        os.environ['AGY_ACP_FORCE_FILE_STORAGE'] = '1'
         os.execv(str(resolved_agy), [str(resolved_agy), *rewritten])
         return 0
 

@@ -23,6 +23,15 @@ from pathlib import Path
 
 args = sys.argv[1:]
 if args == ['usage', '--json']:
+    if os.environ.get('REQUIRE_SSH_CONN') == '1' and not os.environ.get('SSH_CONNECTION'):
+        print(json.dumps({
+            'status': 'SUCCESS',
+            'command': {'name': 'usage', 'data': {'groups': [{'name': 'Gemini Models', 'buckets': [
+                {'window': '5h', 'remaining_fraction': 1.0, 'reset_time': '2099-01-01T00:00:00Z'},
+                {'window': 'weekly', 'remaining_fraction': 1.0, 'reset_time': '2099-01-02T00:00:00Z'},
+            ]}]}},
+        }))
+        sys.exit(0)
     home = Path(os.environ['HOME'])
     tok = home / '.gemini/antigravity-cli/antigravity-oauth-token'
     data = json.loads(tok.read_text())
@@ -489,6 +498,24 @@ class OptionBTests(unittest.TestCase):
         res_empty = self.run_shim(['remove', '1'])
         self.assertNotEqual(res_empty.returncode, 0)
         self.assertIn('No accounts enrolled', res_empty.stderr)
+
+    def test_usage_probe_sets_ssh_connection_when_unset(self):
+        self.set_modes({'one@example.com': {'5h': 0.25, 'weekly': 0.40}})
+        env = dict(
+            os.environ,
+            AGY_POOL_ROOT=str(self.root),
+            AGY_BIN=str(self.fake_agy),
+            FAKE_MODES=str(self.modes_file),
+            REQUIRE_SSH_CONN='1',
+        )
+        env.pop('SSH_CONNECTION', None)
+        env.pop('AGY_POOL_MODE', None)
+        res = subprocess.run(
+            [sys.executable, str(Path(pool.__file__).resolve()), 'status'],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('one@example.com: eligible [5h: 25.0%, weekly: 40.0%]', res.stdout)
 
     def test_route_mode_and_self_recursion_guard(self):
         # route_only must pass `acp --login` and `status` untouched to agy.
