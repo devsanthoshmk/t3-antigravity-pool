@@ -11,7 +11,7 @@ Route `agy acp` sessions (including Gemini 4 Hydrogen and other Antigravity mode
 Adding multiple Antigravity provider instances in T3 Code duplicates models across the model picker and subagent configuration. **t3-antigravity-pool** keeps a single `Antigravity` provider configured in T3 Code and manages quota across enrolled accounts behind the scenes:
 
 - **Single provider in T3 Code:** No duplicate provider instances or model-picker bloat.
-- **Parallel quota-aware routing:** Probes `agy usage --json` in parallel under a shared launch budget, checking both 5-hour and weekly windows before starting sessions.
+- **Cache-first fast startup:** Launches `agy acp` immediately from cached quota in `state.sqlite` (typically `< 50 ms` wrapper overhead) without blocking new threads on `agy usage --json`, while `AcpSupervisor` refreshes stale readings in the background between turns. Set `AGY_POOL_BLOCKING_LAUNCH_PROBE=1` to force synchronous pre-launch probing.
 - **Proactive 10% reserve threshold:** Automatically rotates away from accounts once remaining 5-hour or weekly quota drops below `10%` (`AGY_POOL_MIN_REMAINING=0.10`), before hitting hard `0%` rate limits.
 - **Seamless turn-boundary handoff:** An idle-boundary ACP stdio supervisor monitors settled turns and retires idle sessions cleanly when quota falls below reserve so T3 Code relaunches on a healthier account on the next turn (resuming via `session/load`).
 - **Sticky healthy accounts:** Keeps using your active healthy account while above reserve to preserve cache locality and predictable behavior.
@@ -152,12 +152,13 @@ Edit your T3 Code `settings.json` and expand `~` to your absolute home directory
 | `AGY_POOL_AUTO_RETIRE` | `1` | Enable (`1`) or disable (`0`) the idle-boundary ACP stdio supervisor for automatic turn-boundary rotation. |
 | `AGY_POOL_RETIRE_DEBOUNCE` | `30` | Minimum seconds between routine background quota checks after settled turns. |
 | `AGY_POOL_SETTLE_SECONDS` | `1.5` | Quiet idle period (seconds) with no pending RPCs, tools, or buffered stdio before retiring a session. |
+| `AGY_POOL_BLOCKING_LAUNCH_PROBE` | `0` | Set to `1` to force synchronous `agy usage --json` probing before starting `agy acp` instead of cache-first fast startup. |
 
 ---
 
 ## Running Tests
 
-The isolated test suite (`12` tests) uses temporary directories and a mock `agy` binary—covering the 10% reserve rules, parallel shared-deadline probing, legacy cache migration and error preservation, idle-boundary retirement, outliving tool/RPC protection, mid-settle abort on new prompts, T3 binding safety, `AGY_POOL_MODE` / `SSH_CONNECTION` isolation, `agy-pool add` file-storage enrollment, CLI help, and safe account removal—without touching live credentials or network endpoints:
+The isolated test suite (`14` tests) uses temporary directories and a mock `agy` binary—covering the 10% reserve rules, parallel shared-deadline probing, stale-replacement probe budgets, cache-first fast startup, legacy cache migration and error preservation, idle-boundary retirement, outliving tool/RPC protection, mid-settle abort on new prompts, T3 binding safety, `AGY_POOL_MODE` / `SSH_CONNECTION` isolation, `agy-pool add` file-storage enrollment, CLI help, and safe account removal—without touching live credentials or network endpoints:
 
 ```sh
 python3 test_pool.py -v

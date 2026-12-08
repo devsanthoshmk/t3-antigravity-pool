@@ -563,6 +563,112 @@ class OptionBTests(unittest.TestCase):
         self.assertNotEqual(res_err.returncode, 0)
         self.assertIn('no file-stored OAuth token was written', res_err.stderr)
 
+    def test_retirement_probe_gives_replacements_full_budget_when_stale(self):
+        t3_dir = Path(self.tmp.name) / 't3-budget'
+        t3_dir.mkdir()
+        self.set_modes({
+            'one@example.com': {'5h': 0.50, 'weekly': 0.90, 'sleep': 0.6},
+            'two@example.com': {'5h': 0.85, 'weekly': 0.90, 'sleep': 0.6},
+        })
+        state = pool.PoolState(self.root, self.fake_agy)
+        state.set_active(state.accounts[0])
+
+        # Tight 1.0s budget: cur_acct takes 0.6s and stale replacement also takes 0.6s (1.2s total).
+        # Replacement must get its own full 1.0s budget instead of failing with 0.4s leftover!
+        env = dict(
+            os.environ,
+            AGY_POOL_ROOT=str(self.root),
+            AGY_BIN=str(self.fake_agy),
+            FAKE_MODES=str(self.modes_file),
+            AGY_POOL_MODE='route',
+            AGY_POOL_AUTO_RETIRE='1',
+            AGY_POOL_SETTLE_SECONDS='0.1',
+            AGY_POOL_RETIRE_DEBOUNCE='0',
+            AGY_POOL_LAUNCH_BUDGET='1.0',
+            AGY_POOL_LAUNCH_PROBE_TIMEOUT='1.0',
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(pool.__file__).resolve()), 'acp', '--gemini-dir', str(t3_dir), '--app-data-dir', 'antigravity-acp'],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            def rpc(i, method, params):
+                proc.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': i, 'method': method, 'params': params}) + '\n')
+                proc.stdin.flush()
+                while True:
+                    line = proc.stdout.readline()
+                    self.assertTrue(line, 'Unexpected EOF')
+                    msg = json.loads(line)
+                    if msg.get('id') == i:
+                        return msg
+
+            rpc(1, 'initialize', {'protocolVersion': 1})
+            # Expire replacement acc2 cache so retirement probe must invoke fake_agy for acc2 too!
+            with state.db() as db:
+                db.execute("UPDATE quota_cache SET last_ok_at = 0 WHERE id = 'acc2'")
+            rpc(2, 'session/prompt', {'sessionId': 'sess-1', 'prompt': [{'type': 'text', 'text': 'DROP_BELOW_10'}]})
+            self.assertEqual(proc.wait(timeout=8), 0)
+            self.assertEqual(pool.PoolState(self.root, self.fake_agy).active_id(), 'acc2')
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    def test_cache_first_fast_startup_does_not_block_on_slow_usage_probes(self):
+        t3_dir = Path(self.tmp.name) / 't3-fast'
+        t3_dir.mkdir()
+        # Even if usage probes sleep 5s, stale cached readings launch ACP immediately (< 1.5s).
+        self.set_modes({
+            'one@example.com': {'5h': 0.65, 'weekly': 0.80, 'sleep': 5.0},
+            'two@example.com': {'5h': 0.85, 'weekly': 0.90, 'sleep': 5.0},
+        })
+        state = pool.PoolState(self.root, self.fake_agy)
+        state.set_active(state.accounts[0])
+        old_ts = time.time() - 3600  # 1 hour stale, still valid in cache!
+        for acct in state.accounts[:2]:
+            state.save_quota_result(acct['id'], {
+                'last_ok_at': old_ts, 'last_attempt_at': old_ts,
+                'five_hour': 0.65, 'weekly': 0.80, 'reset_5h': 0.0, 'reset_weekly': 0.0,
+                'groups_json': '[]', 'ok': True, 'last_error': '',
+            })
+
+        env = dict(
+            os.environ,
+            AGY_POOL_ROOT=str(self.root),
+            AGY_BIN=str(self.fake_agy),
+            FAKE_MODES=str(self.modes_file),
+            AGY_POOL_MODE='route',
+            AGY_POOL_AUTO_RETIRE='1',
+        )
+        t0 = time.monotonic()
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(pool.__file__).resolve()), 'acp', '--gemini-dir', str(t3_dir), '--app-data-dir', 'antigravity-acp'],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            proc.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': 1}}) + '\n')
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            elapsed = time.monotonic() - t0
+            self.assertIn('result', json.loads(line))
+            self.assertLess(elapsed, 2.0)
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
     def test_route_mode_and_self_recursion_guard(self):
         # route_only must pass `acp --login` and `status` untouched to agy.
         res_login = self.run_shim(['acp', '--login', '--gemini-dir', '/tmp/x'], route_only=True)

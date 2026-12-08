@@ -42,6 +42,7 @@ CLI_PROBE_TIMEOUT = max(1.0, float(os.environ.get('AGY_POOL_CLI_PROBE_TIMEOUT', 
 RETIRE_PROBE_DEBOUNCE = max(0.0, float(os.environ.get('AGY_POOL_RETIRE_DEBOUNCE', '30')))
 SETTLE_QUIET_SECONDS = max(0.05, float(os.environ.get('AGY_POOL_SETTLE_SECONDS', '1.5')))
 AUTO_RETIRE_DEFAULT = os.environ.get('AGY_POOL_AUTO_RETIRE', '1') != '0'
+BLOCKING_LAUNCH_PROBE = os.environ.get('AGY_POOL_BLOCKING_LAUNCH_PROBE', '0') == '1'
 
 SAFE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 UNUSABLE_ERRORS = {'missing-token', 'invalid-token', 'invalid-app-data-dir'}
@@ -822,7 +823,7 @@ class PoolState:
             if info.get('last_ok_at') and not info.get('last_error'):
                 if (five_h is not None and five_h <= 0.0) or (wk is not None and wk <= 0.0):
                     continue
-                if self.is_healthy_replacement(acct, info, until, now, app_data_dir):
+                if five_h is not None and wk is not None and five_h > MIN_REMAINING and wk > MIN_REMAINING:
                     tier = 4
                     score = min(five_h, wk)
                 else:
@@ -880,6 +881,7 @@ class AcpSupervisor:
         app_data_dir: str,
         auto_retire: bool = AUTO_RETIRE_DEFAULT,
         settle_quiet: float = SETTLE_QUIET_SECONDS,
+        initial_probe_stale: bool = False,
     ):
         self.root = root
         self.agy_bin = agy_bin
@@ -897,9 +899,9 @@ class AcpSupervisor:
         self.client_requests: dict[tuple[str, str | int], str] = {}
         self.agent_requests: dict[tuple[str, str | int], str] = {}
         self.active_tools: set[tuple[str, str]] = set()
-        self.pending_post_turn_check = False
+        self.pending_post_turn_check = initial_probe_stale
         self.expedite_probe = False
-        self.last_probe_at = time.monotonic()
+        self.last_probe_at = 0.0 if initial_probe_stale else time.monotonic()
 
         self.probe_lock = threading.Lock()
         self.probe_running = False
@@ -1024,24 +1026,31 @@ class AcpSupervisor:
             try:
                 state = PoolState(self.root, self.agy_bin)
                 cur_acct = next((a for a in state.accounts if a['id'] == self.account['id']), self.account)
-                deadline = time.monotonic() + LAUNCH_TOTAL_BUDGET
+                cur_deadline = time.monotonic() + LAUNCH_PROBE_TIMEOUT + 2.0
                 cur_info = state.probe_usage(
                     cur_acct,
                     app_data_dir=self.app_data_dir,
                     force=force_current,
-                    deadline=deadline,
+                    deadline=cur_deadline,
                     timeout=LAUNCH_PROBE_TIMEOUT,
                 )
                 now = time.time()
                 if not state.is_account_below_reserve(cur_info, now):
                     return
 
-                # Current account is below reserve (< 10%); probe other enabled accounts in parallel.
+                state.record_event(self.account['id'], 'acp:retire-probe', 'below-reserve')
+                # Current account is below reserve (< 10%); give replacement probes their own full budget.
                 others = [a for a in state.accounts if a.get('enabled', True) and a['id'] != self.account['id']]
                 if not others:
+                    state.record_event(self.account['id'], 'acp:retire-probe', 'no-other-accounts')
                     return
-                left = max(2.0, deadline - time.monotonic())
-                results = state.probe_accounts_parallel(others, app_data_dir=self.app_data_dir, force=False, total_budget=left)
+                results = state.probe_accounts_parallel(
+                    others,
+                    app_data_dir=self.app_data_dir,
+                    force=False,
+                    total_budget=LAUNCH_TOTAL_BUDGET,
+                    per_probe_timeout=LAUNCH_PROBE_TIMEOUT,
+                )
                 now = time.time()
                 with state.db() as db:
                     cooldowns = {r[0]: r[1] for r in db.execute('SELECT id, until FROM accounts')}
@@ -1052,13 +1061,17 @@ class AcpSupervisor:
                     if state.is_healthy_replacement(cand, info, cooldowns.get(cand['id'], 0.0), now, self.app_data_dir):
                         candidates.append((min(info['five_hour'], info['weekly']), cand))
                 if not candidates:
+                    state.record_event(self.account['id'], 'acp:retire-probe', 'no-healthy-replacement')
                     return
                 candidates.sort(key=lambda item: item[0], reverse=True)
                 best = candidates[0][1]
                 with self.probe_lock:
                     self.retirement_plan = (gen, best['id'], best)
-            except Exception:
-                pass
+            except Exception as exc:
+                try:
+                    PoolState(self.root, self.agy_bin).record_event(self.account['id'], 'acp:retire-probe', f'error:{type(exc).__name__}')
+                except Exception:
+                    pass
             finally:
                 with self.probe_lock:
                     self.probe_running = False
@@ -1373,13 +1386,20 @@ def run_acp(args: list[str], root: Path = ROOT, agy_bin: Path | None = None) -> 
 
     enabled = [a for a in state.accounts if a.get('enabled', True)]
     expected_active = state.active_id()
-    state.probe_accounts_parallel(enabled, app_data_dir=app_data_dir, force=False)
+    blocking_probe = os.environ.get('AGY_POOL_BLOCKING_LAUNCH_PROBE', '0') == '1' or BLOCKING_LAUNCH_PROBE
+    # Fast cache-first startup: only block on launch probes if forced, or no enabled account has cached quota.
+    has_any_cache = any((state.get_quota(a['id']) or {}).get('last_ok_at') for a in enabled)
+    if blocking_probe or not has_any_cache:
+        state.probe_accounts_parallel(enabled, app_data_dir=app_data_dir, force=False)
 
     with file_lock(root / 'pool.lock', deadline=time.monotonic() + 5.0):
         state = PoolState(root, resolved_agy)
         account = state.select_account(app_data_dir=app_data_dir, refresh_usage=False, expected_active=expected_active)
         if account is None:
             raise SystemExit('All enrolled Antigravity accounts are currently exhausted, cooling down, or missing tokens. Run `agy-pool status`.')
+
+        acct_info = state.get_quota(account['id']) or {}
+        initial_probe_stale = not acct_info.get('last_ok_at') or (time.time() - acct_info['last_ok_at']) >= USAGE_CACHE_TTL
 
         profile = profile_dir_for(account['id'], root)
         token_path = ensure_profile_token(account, app_data_dir, root)
@@ -1408,6 +1428,7 @@ def run_acp(args: list[str], root: Path = ROOT, agy_bin: Path | None = None) -> 
         t3_dir=t3_dir,
         app_data_dir=app_data_dir,
         auto_retire=True,
+        initial_probe_stale=initial_probe_stale,
     )
     return supervisor.run()
 
