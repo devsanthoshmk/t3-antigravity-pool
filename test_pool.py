@@ -249,7 +249,7 @@ class OptionBTests(unittest.TestCase):
         now = time.time()
         info_exact = {'last_ok_at': now, 'last_error': '', 'five_hour': 0.10, 'weekly': 0.80}
         self.assertFalse(state.is_account_below_reserve(info_exact, now))
-        self.assertFalse(state.is_healthy_replacement(state.accounts[1], info_exact, 0.0, now, 'antigravity-acp'))
+        self.assertEqual(state.replacement_quota(state.accounts[1], info_exact, 0.0, now), 0.10)
 
         # Missing weekly must not qualify as a replacement.
         self.set_modes({
@@ -260,6 +260,20 @@ class OptionBTests(unittest.TestCase):
         state.set_active(state.accounts[0])
         chosen = state.select_account(refresh_usage=True)
         self.assertEqual(chosen['id'], 'acc3')
+
+    def test_full_check_prefers_better_account_when_both_are_below_reserve(self):
+        state = pool.PoolState(self.root, self.fake_agy)
+        state.set_active(state.accounts[2])
+        self.set_modes({
+            'one@example.com': {'fail': True},
+            'two@example.com': {'5h': 1.0, 'weekly': 0.099},
+            'three@example.com': {'5h': 0.49, 'weekly': 0.065},
+        })
+        result = self.run_shim(['check'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(state.active_id(), 'acc2')
+        self.assertEqual(self.run_shim(['check']).returncode, 0)
+        self.assertEqual(state.active_id(), 'acc2')
 
     def test_parallel_probe_slow_account_does_not_starve_healthy_third_account(self):
         self.set_modes({
@@ -928,8 +942,8 @@ class OptionBTests(unittest.TestCase):
         probe_log = Path(self.tmp.name) / 'probes.log'
         self.set_modes({
             'one@example.com': {'5h': 0.50, 'weekly': 0.90},
-            'two@example.com': {'5h': 0.85, 'weekly': 0.90},
-            'three@example.com': {'5h': 0.95, 'weekly': 0.95},
+            'two@example.com': {'5h': 0.85, 'weekly': 0.09},
+            'three@example.com': {'5h': 0.95, 'weekly': 0.099},
         })
         state = pool.PoolState(self.root, self.fake_agy)
         state.set_active(state.accounts[0])

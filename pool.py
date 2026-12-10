@@ -1090,20 +1090,20 @@ class PoolState:
         wk = info.get('weekly')
         return (five_h is not None and five_h < MIN_REMAINING) or (wk is not None and wk < MIN_REMAINING)
 
-    def is_healthy_replacement(self, acct: dict, info: dict | None, cooldown_until: float, now: float, app_data_dir: str) -> bool:
+    def replacement_quota(self, acct: dict, info: dict | None, cooldown_until: float, now: float) -> float:
         if not acct.get('enabled', True) or cooldown_until > now:
-            return False
+            return 0.0
         if not info or info.get('last_error') or not info.get('last_ok_at'):
-            return False
+            return 0.0
         if (now - info['last_ok_at']) > 600:
-            return False
+            return 0.0
         five_h = info.get('five_hour')
         wk = info.get('weekly')
         if five_h is None or wk is None:
-            return False
+            return 0.0
         if cooldown_until > 0 and info['last_ok_at'] <= cooldown_until:
-            return False
-        return five_h > MIN_REMAINING and wk > MIN_REMAINING
+            return 0.0
+        return min(five_h, wk)
 
     def quarantine_account(
         self,
@@ -1241,6 +1241,9 @@ class PoolState:
                     tier = 3
                     vals = [v for v in (five_h, wk) if v is not None]
                     score = min(vals) if vals else 0.0
+                # Below reserve, prefer more remaining quota over the current preference.
+                if tier == 3 and (five_h is None or wk is None):
+                    tier = 2
                 scored.append((tier, is_active, score, acct))
             elif manual_pinned:
                 vals = [v for v in (five_h, wk) if v is not None]
@@ -1252,7 +1255,7 @@ class PoolState:
         if not scored:
             return None
 
-        scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        scored.sort(key=lambda item: (item[0], item[2], item[1]) if item[0] == 3 else (item[0], item[1], item[2]), reverse=True)
         chosen = scored[0][3]
         cur_rev = self.selection_revision()
         can_commit = (
@@ -1541,7 +1544,7 @@ class AcpSupervisor:
             and not self.to_t3_buf
         )
 
-    def _find_fresh_replacement(self, state: PoolState) -> dict | None:
+    def _find_fresh_replacement(self, state: PoolState, current_quota: float = 0.0) -> dict | None:
         others = [a for a in state.accounts if a.get('enabled', True) and a['id'] != self.account['id']]
         results = state.probe_accounts_parallel(others, app_data_dir=self.app_data_dir)
         with state.db() as db:
@@ -1552,8 +1555,9 @@ class AcpSupervisor:
         for candidate in others:
             account_id = candidate['id']
             info = results.get(account_id)
-            if state.is_healthy_replacement(candidate, info, cooldowns.get(account_id, 0.0), now, self.app_data_dir):
-                healthy.append((min(info['five_hour'], info['weekly']), candidate))
+            quota = state.replacement_quota(candidate, info, cooldowns.get(account_id, 0.0), now)
+            if quota > current_quota:
+                healthy.append((quota, candidate))
         if healthy:
             return max(healthy, key=lambda item: item[0])[1]
 
@@ -1625,7 +1629,8 @@ class AcpSupervisor:
 
                 state.record_event(self.account['id'], 'acp:retire-probe', 'below-reserve')
                 # Give parallel replacement probes their own budget.
-                best = self._find_fresh_replacement(state)
+                current_quota = min(q for q in (cur_info.get('five_hour'), cur_info.get('weekly')) if q is not None)
+                best = self._find_fresh_replacement(state, current_quota)
                 if best is None:
                     return
                 with self.probe_lock:
@@ -1688,7 +1693,13 @@ class AcpSupervisor:
                             row = db.execute('SELECT until FROM accounts WHERE id = ?', (fresh['id'],)).fetchone()
                             cooldown_until = row[0] if row else 0.0
                         info = state.get_quota(fresh['id'])
-                        if not state.is_healthy_replacement(fresh, info, cooldown_until, time.time(), self.app_data_dir):
+                        replacement_quota = state.replacement_quota(fresh, info, cooldown_until, time.time())
+                        current_info = state.get_quota(self.account['id']) or {}
+                        current_quota = min(
+                            (q for q in (current_info.get('five_hour'), current_info.get('weekly')) if q is not None),
+                            default=0.0,
+                        )
+                        if replacement_quota <= (0.0 if force_quarantine else current_quota):
                             if not force_quarantine:
                                 self.retirement_plan = None
                                 return False
